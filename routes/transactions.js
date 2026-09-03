@@ -181,4 +181,74 @@ router.delete('/:txnId', auth, async (req, res) => {
   }
 });
 
+// GET /api/businesses/:businessId/cashbooks/:bookId/transactions/sample-csv
+// Download a sample CSV template for bulk import
+router.get('/sample-csv', auth, async (req, res) => {
+  const { businessId, bookId } = req.params;
+  if (!await canReadBook(req.user.userId, businessId, bookId))
+    return res.status(403).json({ error: 'Access denied' });
+
+  const header = 'Date,Time,Remark,Party,Category,Mode,Cash In,Cash Out';
+  const row1 = '2024-04-11,10:05 PM,Cash at 67-FM office,AS,General,Cash,,250000';
+  const row2 = '2024-06-20,02:48 PM,To Arsh Cash for FM,AS,General,Cash,,450000';
+  const row3 = '2024-11-04,11:42 AM,Payment received,,Travel,UPI,85000,';
+  const csv = [header, row1, row2, row3].join('\r\n');
+
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', 'attachment; filename="cashbook_sample_import.csv"');
+  res.send(csv);
+});
+
+// POST /api/businesses/:businessId/cashbooks/:bookId/transactions/bulk
+// Bulk import transactions from CSV/Excel
+router.post('/bulk', auth, async (req, res) => {
+  const { businessId, bookId } = req.params;
+  const userId = req.user.userId;
+  const { entries } = req.body;
+
+  if (!entries || !Array.isArray(entries) || entries.length === 0)
+    return res.status(400).json({ error: 'entries array is required' });
+  if (entries.length > 500)
+    return res.status(400).json({ error: 'Maximum 500 entries allowed per import' });
+  if (!await canWriteBook(userId, businessId, bookId))
+    return res.status(403).json({ error: 'Access denied' });
+
+  const results = { imported: 0, failed: 0, errors: [] };
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    try {
+      if (!e.type || !['IN', 'OUT'].includes(e.type)) {
+        results.failed++;
+        results.errors.push({ row: i + 1, error: 'type must be IN or OUT' });
+        continue;
+      }
+      const amount = parseFloat(e.amount);
+      if (!amount || isNaN(amount) || amount <= 0) {
+        results.failed++;
+        results.errors.push({ row: i + 1, error: 'Invalid amount' });
+        continue;
+      }
+      if (!e.date) {
+        results.failed++;
+        results.errors.push({ row: i + 1, error: 'Date is required' });
+        continue;
+      }
+
+      const id = makeId();
+      await db.query(
+        `INSERT INTO transactions (id, book_id, type, amount, date, party, remarks, category, payment_mode, created_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, COALESCE($11, NOW()))`,
+        [id, bookId, e.type, amount, e.date, e.party || null, e.remarks || null, e.category || null, e.payment_mode || null, userId, e.created_at || null]
+      );
+      results.imported++;
+    } catch (err) {
+      results.failed++;
+      results.errors.push({ row: i + 1, error: err.message });
+    }
+  }
+
+  res.json(results);
+});
+
 module.exports = router;
