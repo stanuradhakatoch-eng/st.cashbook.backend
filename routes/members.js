@@ -2,52 +2,20 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
-const store = require('../data/store');
 const { User, BusinessMember } = require('../models');
+const { requireBook, BOOK_ROLES } = require('../middleware/authorize');
 
 function makeId() {
   return 'mbr_' + Date.now() + Math.random().toString(36).slice(2, 6);
 }
 
-async function ownsBook(userId, businessId, bookId) {
-  const { rows } = await db.query(
-    `SELECT c.id FROM cashbooks c
-     JOIN businesses b ON b.id = c.business_id
-     WHERE c.id = $1 AND b.user_id = $2`,
-    [bookId, userId]
-  );
-  return rows.length > 0;
-}
-
-async function canReadBook(userId, businessId, bookId) {
-  if (await ownsBook(userId, businessId, bookId)) return true;
-  const { rows } = await db.query(
-    'SELECT id FROM book_members WHERE book_id = $1 AND user_id = $2',
-    [bookId, userId]
-  );
-  return rows.length > 0;
-}
-
-async function isBookAdmin(userId, bookId) {
-  const { rows } = await db.query(
-    'SELECT role FROM book_members WHERE book_id = $1 AND user_id = $2 LIMIT 1',
-    [bookId, userId]
-  );
-  return rows[0]?.role === 'Book Admin';
-}
+const tooLong = (v, n) => v !== undefined && v !== null && String(v).length > n;
 
 // GET /api/businesses/:businessId/cashbooks/:bookId/members
-router.get('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  if (!await canReadBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+router.get('/', auth, requireBook('read'), async (req, res) => {
+  const bookId = req.book.id;
   try {
-    const { rows: bizRows } = await db.query(
-      'SELECT b.user_id FROM cashbooks c JOIN businesses b ON c.business_id = b.id WHERE c.id = $1',
-      [bookId]
-    );
-    const ownerId = bizRows[0]?.user_id;
+    const ownerId = req.book.ownerId;
     const ownerUser = ownerId ? await User.findById(ownerId) : null;
 
     const primaryAdmin = {
@@ -75,7 +43,7 @@ router.get('/', auth, async (req, res) => {
       [bookId]
     );
 
-    const filteredRows = rows.filter(r => r.user_id !== ownerId);
+    const filteredRows = rows.filter((r) => r.user_id !== ownerId);
     res.json({ members: [primaryAdmin, ...filteredRows] });
   } catch (err) {
     console.error('[members GET]', err.message);
@@ -83,28 +51,31 @@ router.get('/', auth, async (req, res) => {
   }
 });
 
-// POST /api/businesses/:businessId/cashbooks/:bookId/members
-router.post('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
+// POST /api/businesses/:businessId/cashbooks/:bookId/members — owner or Book Admin.
+// requireBook has already checked that the book belongs to :businessId.
+router.post('/', auth, requireBook('admin'), async (req, res) => {
+  const { businessId } = req.params;
+  const bookId = req.book.id;
   const userId = req.user.userId;
-  const isOwner = await ownsBook(userId, businessId, bookId);
-  if (!isOwner && !await isBookAdmin(userId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
 
-  const { user_id, name, mobile, email, role } = req.body;
+  const { user_id, name, mobile, email, role } = req.body || {};
   if (!name || !role) return res.status(400).json({ error: 'name and role are required' });
-  if (!isOwner && role === 'Primary Admin')
-    return res.status(403).json({ error: 'Only the book owner can assign Primary Admin role' });
+  if (!BOOK_ROLES.includes(role)) return res.status(400).json({ error: `role must be one of: ${BOOK_ROLES.join(', ')}` });
+  if (tooLong(name, 200) || tooLong(mobile, 20) || tooLong(email, 254))
+    return res.status(400).json({ error: 'Member details are too long' });
 
-  const { rows: bizRows } = await db.query('SELECT user_id FROM businesses WHERE id = $1', [businessId]);
-  if (bizRows[0]?.user_id === user_id)
+  const ownerId = req.book.ownerId;
+  if (user_id && user_id === ownerId)
     return res.status(400).json({ error: 'Book owner is already the Primary Admin' });
 
-  let finalUserId = user_id || null;
-  const { User } = require('../models');
-  if (!finalUserId) {
+  let finalUserId = null;
+  if (user_id) {
+    const u = await User.findById(user_id);
+    if (!u) return res.status(400).json({ error: 'User not found' });
+    finalUserId = u.id;
+  } else {
     if (email) {
-      const u = await User.findByEmail(email);
+      const u = await User.findByEmail(String(email).toLowerCase().trim());
       if (u) finalUserId = u.id;
     }
     if (!finalUserId && mobile) {
@@ -112,46 +83,37 @@ router.post('/', auth, async (req, res) => {
       if (u) finalUserId = u.id;
     }
   }
+  if (finalUserId === ownerId)
+    return res.status(400).json({ error: 'Book owner is already the Primary Admin' });
 
   const id = makeId();
   try {
     // Add to business_members if not already present
     if (finalUserId) {
-      const { rows: bizRows } = await db.query(
+      const { rows: existing } = await db.query(
         'SELECT id FROM business_members WHERE business_id = $1 AND user_id = $2',
         [businessId, finalUserId]
       );
-      if (bizRows.length === 0) {
-        await require('../models').BusinessMember.create({
-          business_id: businessId,
-          user_id: finalUserId,
-          name,
-          mobile: mobile || null,
-          email: email || null,
-          role: 'Employee',
-          invite_status: 'Accepted',
-          invited_by: userId
+      if (existing.length === 0) {
+        await BusinessMember.create({
+          business_id: businessId, user_id: finalUserId, name,
+          mobile: mobile || null, email: email || null,
+          role: 'Employee', invite_status: 'Accepted', invited_by: userId,
         });
       }
     } else if (email || mobile) {
-       const q = email ? 'email = $2' : 'mobile = $2';
-       const p = email ? email : mobile;
-       const { rows: bizRows } = await db.query(
-         `SELECT id FROM business_members WHERE business_id = $1 AND ${q}`,
-         [businessId, p]
-       );
-       if (bizRows.length === 0) {
-         await require('../models').BusinessMember.create({
-           business_id: businessId,
-           user_id: null,
-           name,
-           mobile: mobile || null,
-           email: email || null,
-           role: 'Employee',
-           invite_status: 'Accepted',
-           invited_by: userId
-         });
-       }
+      const q = email ? 'email = $2' : 'mobile = $2';
+      const { rows: existing } = await db.query(
+        `SELECT id FROM business_members WHERE business_id = $1 AND ${q}`,
+        [businessId, email || mobile]
+      );
+      if (existing.length === 0) {
+        await BusinessMember.create({
+          business_id: businessId, user_id: null, name,
+          mobile: mobile || null, email: email || null,
+          role: 'Employee', invite_status: 'Accepted', invited_by: userId,
+        });
+      }
     }
 
     const { rows } = await db.query(
@@ -160,56 +122,24 @@ router.post('/', auth, async (req, res) => {
       [id, bookId, finalUserId, name, mobile || null, email || null, role]
     );
 
-    // Also add them to the business team (Pending) so they appear on the Team page's
-    // "Pending Invitations". Non-fatal: never block the book-member add on this.
-    try {
-      const ownerId = bizRows[0]?.user_id;
-      const normEmail = email ? email.toLowerCase().trim() : null;
-      if (user_id !== ownerId) { // owner is already the Primary Admin
-        let existingBiz = null;
-        if (user_id)               existingBiz = await BusinessMember.findOne({ business_id: businessId, user_id });
-        if (!existingBiz && normEmail) existingBiz = await BusinessMember.findOne({ business_id: businessId, email: normEmail });
-        if (!existingBiz && mobile)    existingBiz = await BusinessMember.findOne({ business_id: businessId, mobile });
-        if (!existingBiz) {
-          await BusinessMember.create({
-            business_id:   businessId,
-            user_id:       user_id || null,
-            name,
-            mobile:        mobile || null,
-            email:         normEmail,
-            role:          'Employee',
-            // Registered users (found in DB) join directly as active members;
-            // unregistered users stay Pending until they accept the emailed invite.
-            invite_status: user_id ? 'Accepted' : 'Pending',
-            invited_by:    userId,
-          });
-        }
-      }
-    } catch (e) {
-      console.warn('[members POST] business-team sync skipped:', e.message);
-    }
-
     res.status(201).json({ member: rows[0] });
   } catch (err) {
-    if (err.message?.includes('UNIQUE')) return res.status(409).json({ error: 'Member already in this book' });
+    if (err.message?.includes('UNIQUE') || err.code === '23505') return res.status(409).json({ error: 'Member already in this book' });
     console.error('[members POST]', err.message);
     res.status(500).json({ error: 'Failed to add member' });
   }
 });
 
-// PATCH /api/businesses/:businessId/cashbooks/:bookId/members/:memberId
-router.patch('/:memberId', auth, async (req, res) => {
-  const { businessId, bookId, memberId } = req.params;
-  if (!await ownsBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
-  const { role } = req.body;
+// PATCH /api/businesses/:businessId/cashbooks/:bookId/members/:memberId — owner only
+router.patch('/:memberId', auth, requireBook('owner'), async (req, res) => {
+  const { role } = req.body || {};
   if (!role) return res.status(400).json({ error: 'role is required' });
+  if (!BOOK_ROLES.includes(role)) return res.status(400).json({ error: `role must be one of: ${BOOK_ROLES.join(', ')}` });
 
   try {
     const { rows } = await db.query(
       'UPDATE book_members SET role=$1 WHERE id=$2 AND book_id=$3 RETURNING *',
-      [role, memberId, bookId]
+      [role, req.params.memberId, req.book.id]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'Member not found' });
     res.json({ member: rows[0] });
@@ -219,14 +149,10 @@ router.patch('/:memberId', auth, async (req, res) => {
   }
 });
 
-// DELETE /api/businesses/:businessId/cashbooks/:bookId/members/:memberId
-router.delete('/:memberId', auth, async (req, res) => {
-  const { businessId, bookId, memberId } = req.params;
-  if (!await ownsBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+// DELETE /api/businesses/:businessId/cashbooks/:bookId/members/:memberId — owner only
+router.delete('/:memberId', auth, requireBook('owner'), async (req, res) => {
   try {
-    await db.query('DELETE FROM book_members WHERE id=$1 AND book_id=$2', [memberId, bookId]);
+    await db.query('DELETE FROM book_members WHERE id=$1 AND book_id=$2', [req.params.memberId, req.book.id]);
     res.json({ success: true });
   } catch (err) {
     console.error('[members DELETE]', err.message);

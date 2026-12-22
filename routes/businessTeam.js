@@ -1,63 +1,70 @@
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const auth    = require('../middleware/authMiddleware');
-const { BusinessMember, Business, User, BookMember, Cashbook } = require('../models');
+const db      = require('../db');
+const { BusinessMember, User, BookMember } = require('../models');
+const { requireBusinessOwner, bookInBusiness, BOOK_ROLES, BUSINESS_ROLES } = require('../middleware/authorize');
 
-// Verify user owns the business
-async function requireAccess(req, res, next) {
-  const biz = await Business.findById(req.params.businessId);
-  if (!biz) return res.status(404).json({ error: 'Business not found' });
-  if (biz.user_id !== req.user.userId) return res.status(403).json({ error: 'Forbidden' });
-  req.business = biz;
-  next();
-}
+// Every route here is for the business owner only.
+const owner = [auth, requireBusinessOwner()];
+
+const tooLong = (v, n) => v !== undefined && v !== null && String(v).length > n;
+// Optional text field: undefined, null or a string.
+const isOptText = (...vals) => vals.every((v) => v === undefined || v === null || typeof v === 'string');
 
 /**
- * Resolve a memberId to { userId, memberName, memberEmail, memberMobile }.
+ * Resolve a memberId that must belong to THIS business, to
+ * { userId, memberName, memberEmail, memberMobile, isOwner, member }.
+ * Returns null for unknown ids and for members of other businesses.
  * For invited-but-not-yet-registered members (user_id = null), we try to
  * look them up by email so we can still operate on their book memberships.
  */
-async function resolveMember(memberId) {
+async function resolveMember(memberId, biz) {
   if (memberId.startsWith('owner_')) {
-    const userId = memberId.replace('owner_', '');
-    const owner = await User.findById(userId);
-    return { userId, memberName: owner?.name || 'Owner', memberEmail: owner?.email || '', memberMobile: '' };
+    if (memberId !== `owner_${biz.user_id}`) return null;
+    const ownerUser = await User.findById(biz.user_id);
+    return { userId: biz.user_id, memberName: ownerUser?.name || 'Owner', memberEmail: ownerUser?.email || '', memberMobile: '', isOwner: true };
   }
   const member = await BusinessMember.findById(memberId);
-  if (!member) return null;
+  if (!member || member.business_id !== biz.id) return null;
 
   let userId = member.user_id || null;
   const memberEmail = member.email || '';
-  const memberMobile = member.mobile || '';
-  const memberName = member.name;
-
-  // Try to resolve user_id from email (invited but not yet registered)
   if (!userId && memberEmail) {
     const userByEmail = await User.findByEmail(memberEmail);
     if (userByEmail) {
       userId = userByEmail.id;
-      // Back-fill for future lookups
       await BusinessMember.update(memberId, { user_id: userId }).catch(() => {});
     }
   }
+  return { userId, memberName: member.name, memberEmail, memberMobile: member.mobile || '', isOwner: false, member };
+}
 
-  return { userId, memberName, memberEmail, memberMobile };
+// reports_to must point inside this business. The Team page sends a member
+// id ("owner_<userId>" or a business_members id); a user id is accepted too.
+async function validReportsTo(value, biz) {
+  if (value === null || value === '') return true;
+  if (typeof value !== 'string') return false;
+  if (value === `owner_${biz.user_id}` || value === biz.user_id) return true;
+  const byId = await BusinessMember.findById(value);
+  if (byId) return byId.business_id === biz.id;
+  return !!(await BusinessMember.findOne({ business_id: biz.id, user_id: value }));
 }
 
 // GET / — list all members (owner is always first as Primary Admin)
-router.get('/', auth, requireAccess, async (req, res) => {
+router.get('/', ...owner, async (req, res) => {
   const biz = req.business;
-  const owner = await User.findById(biz.user_id);
+  const ownerUser = await User.findById(biz.user_id);
   const dbMembers = await BusinessMember.findByBusiness(biz.id);
 
   const ownerEntry = {
     id:            `owner_${biz.user_id}`,
     business_id:   biz.id,
     user_id:       biz.user_id,
-    name:          owner?.name || 'Owner',
-    mobile:        owner?.mobile || null,
-    email:         owner?.email || null,
-    employee_id:   owner?.employee_id || null,
+    name:          ownerUser?.name || 'Owner',
+    mobile:        ownerUser?.mobile || null,
+    email:         ownerUser?.email || null,
+    employee_id:   ownerUser?.employee_id || null,
     role:          'Primary Admin',
     invite_status: 'Accepted',
     reports_to:    null,
@@ -68,45 +75,41 @@ router.get('/', auth, requireAccess, async (req, res) => {
   res.json({ members: [ownerEntry, ...dbMembers] });
 });
 
-// POST / — add member (idempotent: returns existing if same mobile/email/user_id found)
-router.post('/', auth, requireAccess, async (req, res) => {
-  const { name, mobile, email, role, user_id, employee_id } = req.body;
+// POST / — add member
+router.post('/', ...owner, async (req, res) => {
+  const { name, mobile, email, role, user_id, employee_id } = req.body || {};
+  if (!isOptText(name, mobile, email, role, user_id, employee_id)) return res.status(400).json({ error: 'Invalid member details' });
   if (!name?.trim() && !mobile && !email) return res.status(400).json({ error: 'name or email required' });
+  if (role !== undefined && role !== null && !BUSINESS_ROLES.includes(role))
+    return res.status(400).json({ error: `role must be one of: ${BUSINESS_ROLES.join(', ')}` });
+  if (tooLong(name, 200) || tooLong(mobile, 20) || tooLong(email, 254) || tooLong(employee_id, 50))
+    return res.status(400).json({ error: 'Member details are too long' });
 
-  const bizId = req.params.businessId;
-
-  // Dedup: return 400 if same identifier already in this business
-  // 1. Check if the invited person is the owner
   const biz = req.business;
-  const owner = await User.findById(biz.user_id);
-  if (owner) {
+  if (user_id && !(await User.findById(user_id))) return res.status(400).json({ error: 'User not found' });
+
+  const ownerUser = await User.findById(biz.user_id);
+  if (ownerUser) {
     if (
-      (user_id && owner.id === user_id) ||
-      (mobile && owner.mobile === mobile) ||
-      (email && owner.email && owner.email.toLowerCase() === email.toLowerCase().trim())
+      (user_id && ownerUser.id === user_id) ||
+      (mobile && ownerUser.mobile === mobile) ||
+      (email && ownerUser.email && ownerUser.email.toLowerCase() === email.toLowerCase().trim())
     ) {
       return res.status(400).json({ error: 'User is already the owner of this business.' });
     }
   }
 
-  // 2. Check if the person is already a business member
   let existing = null;
-  if (user_id) {
-    existing = await BusinessMember.findOne({ business_id: bizId, user_id });
-  }
-  if (!existing && mobile) {
-    existing = await BusinessMember.findOne({ business_id: bizId, mobile });
-  }
-  if (!existing && email) {
-    existing = await BusinessMember.findOne({ business_id: bizId, email: email.toLowerCase().trim() });
-  }
+  if (user_id) existing = await BusinessMember.findOne({ business_id: biz.id, user_id });
+  if (!existing && mobile) existing = await BusinessMember.findOne({ business_id: biz.id, mobile });
+  if (!existing && email) existing = await BusinessMember.findOne({ business_id: biz.id, email: email.toLowerCase().trim() });
   if (existing) {
     const statusText = existing.invite_status === 'Pending' ? 'already invited' : 'already a member';
     return res.status(400).json({ error: `User is ${statusText} in this business.` });
   }
 
   const member = await BusinessMember.create({
-    business_id:   bizId,
+    business_id:   biz.id,
     user_id:       user_id || null,
     name:          name?.trim() || email || mobile,
     mobile:        mobile || null,
@@ -119,25 +122,25 @@ router.post('/', auth, requireAccess, async (req, res) => {
   res.status(201).json({ member });
 });
 
-// PATCH /:id — update role / employee_id / reports_to
-router.patch('/:id', auth, requireAccess, async (req, res) => {
-  const { role, employee_id, reports_to } = req.body;
+// PATCH /:id — update role / employee_id / reports_to (members of THIS business only)
+router.patch('/:id', ...owner, async (req, res) => {
+  const { role, employee_id, reports_to } = req.body || {};
+  const biz = req.business;
+  if (!isOptText(role, employee_id, reports_to)) return res.status(400).json({ error: 'Invalid member details' });
+  if (tooLong(employee_id, 50)) return res.status(400).json({ error: 'Employee ID is too long' });
 
-  // Owner (Primary Admin) is not a business_members row — their Employee ID lives
-  // on the user record. Role/reports_to are not editable for the owner.
   if (req.params.id.startsWith('owner_')) {
-    if (employee_id !== undefined) {
-      await User.update(req.business.user_id, { employee_id: employee_id || null });
-    }
-    const owner = await User.findById(req.business.user_id);
+    if (req.params.id !== `owner_${biz.user_id}`) return res.status(404).json({ error: 'Member not found' });
+    if (employee_id !== undefined) await User.update(biz.user_id, { employee_id: employee_id || null });
+    const ownerUser = await User.findById(biz.user_id);
     return res.json({ member: {
-      id:            `owner_${req.business.user_id}`,
-      business_id:   req.business.id,
-      user_id:       req.business.user_id,
-      name:          owner?.name || 'Owner',
-      mobile:        owner?.mobile || null,
-      email:         owner?.email || null,
-      employee_id:   owner?.employee_id || null,
+      id:            `owner_${biz.user_id}`,
+      business_id:   biz.id,
+      user_id:       biz.user_id,
+      name:          ownerUser?.name || 'Owner',
+      mobile:        ownerUser?.mobile || null,
+      email:         ownerUser?.email || null,
+      employee_id:   ownerUser?.employee_id || null,
       role:          'Primary Admin',
       invite_status: 'Accepted',
       reports_to:    null,
@@ -145,35 +148,59 @@ router.patch('/:id', auth, requireAccess, async (req, res) => {
     } });
   }
 
+  const current = await BusinessMember.findById(req.params.id);
+  if (!current || current.business_id !== biz.id) return res.status(404).json({ error: 'Member not found' });
+
   const updates = {};
-  if (role        !== undefined) updates.role        = role;
+  if (role !== undefined) {
+    if (!BUSINESS_ROLES.includes(role)) return res.status(400).json({ error: `role must be one of: ${BUSINESS_ROLES.join(', ')}` });
+    updates.role = role;
+  }
   if (employee_id !== undefined) updates.employee_id = employee_id;
-  if (reports_to  !== undefined) updates.reports_to  = reports_to;
-  const member = await BusinessMember.update(req.params.id, updates);
-  if (!member) return res.status(404).json({ error: 'Member not found' });
+  if (reports_to !== undefined) {
+    if (!(await validReportsTo(reports_to, biz))) return res.status(400).json({ error: 'reports_to must be a member of this business' });
+    updates.reports_to = reports_to || null;
+  }
+  const member = await BusinessMember.update(current.id, updates);
   res.json({ member });
 });
 
-// DELETE /:id — remove from business
-router.delete('/:id', auth, requireAccess, async (req, res) => {
-  await BusinessMember.delete(req.params.id);
+// DELETE /:id — remove from business. Their book memberships in this business
+// are removed too, so a removed team member can no longer open its books.
+router.delete('/:id', ...owner, async (req, res) => {
+  const biz = req.business;
+  const current = await BusinessMember.findById(req.params.id);
+  if (!current || current.business_id !== biz.id) return res.status(404).json({ error: 'Member not found' });
+
+  const conditions = [];
+  const params = [biz.id];
+  if (current.user_id) { params.push(current.user_id); conditions.push(`user_id = $${params.length}`); }
+  if (current.email)   { params.push(current.email);   conditions.push(`email = $${params.length}`); }
+  if (current.mobile)  { params.push(current.mobile);  conditions.push(`mobile = $${params.length}`); }
+  if (conditions.length) {
+    await db.query(
+      `DELETE FROM book_members
+        WHERE book_id IN (SELECT id FROM cashbooks WHERE business_id = $1)
+          AND (${conditions.join(' OR ')})`,
+      params
+    );
+  }
+  await BusinessMember.delete(current.id);
   res.json({ success: true });
 });
 
 // GET /:memberId/books — list all cashbooks this member belongs to in this business
-router.get('/:memberId/books', auth, requireAccess, async (req, res) => {
-  const { memberId, businessId } = req.params;
-
-  const resolved = await resolveMember(memberId);
+router.get('/:memberId/books', ...owner, async (req, res) => {
+  const { businessId } = req.params;
+  const resolved = await resolveMember(req.params.memberId, req.business);
   if (!resolved) return res.status(404).json({ error: 'Member not found' });
   const { userId, memberEmail } = resolved;
 
   if (userId) {
     const rows = await BookMember.findByUser(userId, businessId);
-    return res.json({ books: rows.map(r => ({ bookId: r.bookId, bookName: r.bookName, role: r.role })) });
+    return res.json({ books: rows.map((r) => ({ bookId: r.bookId, bookName: r.bookName, role: r.role })) });
   }
 
-  // No user account yet — look up by email in book_members
   if (memberEmail) {
     const { rows } = await BookMember.query(
       `SELECT bm.id, bm.book_id AS "bookId", c.name AS "bookName", bm.role
@@ -183,52 +210,38 @@ router.get('/:memberId/books', auth, requireAccess, async (req, res) => {
        ORDER BY bm.created_at ASC`,
       [memberEmail, businessId]
     );
-    return res.json({ books: rows.map(r => ({ bookId: r.bookId, bookName: r.bookName, role: r.role })) });
+    return res.json({ books: rows.map((r) => ({ bookId: r.bookId, bookName: r.bookName, role: r.role })) });
   }
 
   res.json({ books: [] });
 });
 
 // POST /:memberId/books — add this member to a cashbook with a role
-router.post('/:memberId/books', auth, requireAccess, async (req, res) => {
-  const { memberId, businessId } = req.params;
-  const { bookId, role } = req.body;
-  if (!bookId) return res.status(400).json({ error: 'bookId is required' });
+router.post('/:memberId/books', ...owner, async (req, res) => {
+  const { bookId, role } = req.body || {};
+  if (!bookId || typeof bookId !== 'string') return res.status(400).json({ error: 'bookId is required' });
+  const bookRole = role || 'Data Operator';
+  if (!BOOK_ROLES.includes(bookRole)) return res.status(400).json({ error: `role must be one of: ${BOOK_ROLES.join(', ')}` });
 
-  const book = await Cashbook.findById(bookId);
-  if (!book || book.business_id !== businessId) {
-    return res.status(404).json({ error: 'Cashbook not found in this business' });
-  }
+  const book = await bookInBusiness(bookId, req.business.id);
+  if (!book) return res.status(404).json({ error: 'Cashbook not found in this business' });
 
-  const resolved = await resolveMember(memberId);
+  const resolved = await resolveMember(req.params.memberId, req.business);
   if (!resolved) return res.status(404).json({ error: 'Member not found' });
+  if (resolved.isOwner) return res.status(400).json({ error: 'The owner already has full access to every book' });
   const { userId, memberName, memberEmail, memberMobile } = resolved;
 
-  // Upsert: if already in book, just update role
+  let existing = null;
   if (userId) {
-    const existing = await BookMember.findOne({ book_id: bookId, user_id: userId });
-    if (existing) {
-      await BookMember.update(existing.id, { role: role || 'Data Operator' });
-      return res.json({ bookId, bookName: book.name, role: role || 'Data Operator' });
-    }
+    existing = await BookMember.findOne({ book_id: bookId, user_id: userId });
   } else if (memberEmail) {
-    const { rows } = await BookMember.query(
-      'SELECT * FROM book_members WHERE book_id = $1 AND email = $2 LIMIT 1',
-      [bookId, memberEmail]
-    );
-    if (rows[0]) {
-      await BookMember.update(rows[0].id, { role: role || 'Data Operator' });
-      return res.json({ bookId, bookName: book.name, role: role || 'Data Operator' });
-    }
+    existing = (await BookMember.query('SELECT * FROM book_members WHERE book_id = $1 AND email = $2 LIMIT 1', [bookId, memberEmail])).rows[0];
   } else if (memberMobile) {
-    const { rows } = await BookMember.query(
-      'SELECT * FROM book_members WHERE book_id = $1 AND mobile = $2 LIMIT 1',
-      [bookId, memberMobile]
-    );
-    if (rows[0]) {
-      await BookMember.update(rows[0].id, { role: role || 'Data Operator' });
-      return res.json({ bookId, bookName: book.name, role: role || 'Data Operator' });
-    }
+    existing = (await BookMember.query('SELECT * FROM book_members WHERE book_id = $1 AND mobile = $2 LIMIT 1', [bookId, memberMobile])).rows[0];
+  }
+  if (existing) {
+    await BookMember.update(existing.id, { role: bookRole });
+    return res.json({ bookId, bookName: book.name, role: bookRole });
   }
 
   await BookMember.create({
@@ -237,12 +250,12 @@ router.post('/:memberId/books', auth, requireAccess, async (req, res) => {
     name:    memberName,
     mobile:  memberMobile || null,
     email:   memberEmail || null,
-    role:    role || 'Data Operator',
+    role:    bookRole,
     invite_status: 'Accepted',
     invited_by:    req.user.userId,
   });
 
-  res.status(201).json({ bookId, bookName: book.name, role: role || 'Data Operator' });
+  res.status(201).json({ bookId, bookName: book.name, role: bookRole });
 });
 
 // Helper: find a book_member row for a resolved member
@@ -262,37 +275,29 @@ async function findBookMemberRow(bookId, userId, memberEmail) {
 }
 
 // PATCH /:memberId/books/:bookId — change member's role in a specific book
-router.patch('/:memberId/books/:bookId', auth, requireAccess, async (req, res) => {
-  const { memberId, bookId } = req.params;
-  const { role } = req.body;
+router.patch('/:memberId/books/:bookId', ...owner, async (req, res) => {
+  const { role } = req.body || {};
   if (!role) return res.status(400).json({ error: 'role is required' });
-  try {
-    const resolved = await resolveMember(memberId);
-    if (!resolved) return res.status(404).json({ error: 'Member not found' });
-    const existing = await findBookMemberRow(bookId, resolved.userId, resolved.memberEmail);
-    if (!existing) return res.status(404).json({ error: 'Book member not found' });
-    const updated = await BookMember.update(existing.id, { role });
-    res.json({ success: true, role: updated.role });
-  } catch (err) {
-    console.error('[PATCH team/:memberId/books/:bookId]', err.message);
-    res.status(500).json({ error: err.message });
-  }
+  if (!BOOK_ROLES.includes(role)) return res.status(400).json({ error: `role must be one of: ${BOOK_ROLES.join(', ')}` });
+
+  if (!(await bookInBusiness(req.params.bookId, req.business.id))) return res.status(404).json({ error: 'Cashbook not found in this business' });
+  const resolved = await resolveMember(req.params.memberId, req.business);
+  if (!resolved) return res.status(404).json({ error: 'Member not found' });
+  const existing = await findBookMemberRow(req.params.bookId, resolved.userId, resolved.memberEmail);
+  if (!existing) return res.status(404).json({ error: 'Book member not found' });
+  const updated = await BookMember.update(existing.id, { role });
+  res.json({ success: true, role: updated.role });
 });
 
 // DELETE /:memberId/books/:bookId — remove member from a specific book
-router.delete('/:memberId/books/:bookId', auth, requireAccess, async (req, res) => {
-  const { memberId, bookId } = req.params;
-  try {
-    const resolved = await resolveMember(memberId);
-    if (!resolved) return res.status(404).json({ error: 'Member not found' });
-    const existing = await findBookMemberRow(bookId, resolved.userId, resolved.memberEmail);
-    if (!existing) return res.status(404).json({ error: 'Book member not found' });
-    await BookMember.delete(existing.id);
-    res.json({ success: true });
-  } catch (err) {
-    console.error('[DELETE team/:memberId/books/:bookId]', err.message);
-    res.status(500).json({ error: err.message });
-  }
+router.delete('/:memberId/books/:bookId', ...owner, async (req, res) => {
+  if (!(await bookInBusiness(req.params.bookId, req.business.id))) return res.status(404).json({ error: 'Cashbook not found in this business' });
+  const resolved = await resolveMember(req.params.memberId, req.business);
+  if (!resolved) return res.status(404).json({ error: 'Member not found' });
+  const existing = await findBookMemberRow(req.params.bookId, resolved.userId, resolved.memberEmail);
+  if (!existing) return res.status(404).json({ error: 'Book member not found' });
+  await BookMember.delete(existing.id);
+  res.json({ success: true });
 });
 
 module.exports = router;

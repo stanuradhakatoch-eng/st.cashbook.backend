@@ -2,78 +2,39 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
-const multer = require('multer');
-const path = require('path');
+const { requireBook } = require('../middleware/authorize');
+const { validateEntry } = require('../utils/validateEntry');
 
 function makeId() {
   return 'txn_' + Date.now() + Math.random().toString(36).slice(2, 6);
 }
 
-// Bill attachments — stored on disk under /uploads (served statically by server.js)
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, 'uploads/'),
-  filename: (req, file, cb) => {
-    cb(null, `bill-${req.params.bookId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}${path.extname(file.originalname)}`);
-  },
-});
-const upload = multer({ storage });
+const parseCustom = (t) => {
+  if (!t.custom_fields) return {};
+  try { return JSON.parse(t.custom_fields); } catch { return {}; }
+};
 
-// Normalise incoming attachments (array or JSON string) → JSON string for storage
-function toAttachmentsJson(attachments) {
-  if (attachments == null) return null;
-  if (typeof attachments === 'string') return attachments || null;
-  if (Array.isArray(attachments)) return attachments.length ? JSON.stringify(attachments) : null;
-  return null;
+const parseAttachments = (value) => {
+  if (!value) return [];
+  try { const a = JSON.parse(value); return Array.isArray(a) ? a : []; } catch { return []; }
+};
+
+// Bill attachments are temporarily disabled. Existing references are kept and
+// can only be removed, never added: the stored list is filtered to the paths
+// the client still sends.
+function keepExistingAttachments(stored, requested) {
+  const existing = parseAttachments(stored);
+  if (requested === undefined) return existing.length ? JSON.stringify(existing) : null;
+  const wanted = Array.isArray(requested) ? requested
+    : typeof requested === 'string' ? parseAttachments(requested) : [];
+  const kept = existing.filter((url) => wanted.includes(url));
+  return kept.length ? JSON.stringify(kept) : null;
 }
 
-async function ownsBook(userId, businessId, bookId) {
-  const { rows } = await db.query(
-    `SELECT c.id FROM cashbooks c
-     JOIN businesses b ON b.id = c.business_id
-     WHERE c.id = $1 AND b.user_id = $2`,
-    [bookId, userId]
-  );
-  return rows.length > 0;
-}
-
-// Returns the user's book_member role, or null if not a member / is owner
-async function getBookMemberRole(userId, businessId, bookId) {
-  const { rows } = await db.query(
-    `SELECT bm.role FROM book_members bm
-     WHERE bm.book_id = $1 AND bm.user_id = $2
-     LIMIT 1`,
-    [bookId, userId]
-  );
-  return rows[0]?.role || null;
-}
-
-// Can read: owner OR any book_member
-async function canReadBook(userId, businessId, bookId) {
-  if (await ownsBook(userId, businessId, bookId)) return true;
-  const role = await getBookMemberRole(userId, businessId, bookId);
-  return role !== null;
-}
-
-// Can write (add/edit/delete): owner OR book_member with Data Operator or Book Admin
-async function canWriteBook(userId, businessId, bookId) {
-  if (await ownsBook(userId, businessId, bookId)) return true;
-  const role = await getBookMemberRole(userId, businessId, bookId);
-  return role === 'Data Operator' || role === 'Book Admin';
-}
+const ATTACHMENTS_DISABLED = { error: 'Bill attachments are temporarily disabled.' };
 
 // GET /api/businesses/:businessId/cashbooks/:bookId/transactions
-router.get('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  const userId = req.user.userId;
-
-  let myRole;
-  if (await ownsBook(userId, businessId, bookId)) {
-    myRole = 'Primary Admin';
-  } else {
-    myRole = await getBookMemberRole(userId, businessId, bookId);
-  }
-  if (!myRole) return res.status(403).json({ error: 'Access denied' });
-
+router.get('/', auth, requireBook('read'), async (req, res) => {
   try {
     const { rows } = await db.query(
       `SELECT t.*, u.name AS created_by_name
@@ -81,13 +42,10 @@ router.get('/', auth, async (req, res) => {
        LEFT JOIN users u ON u.id = t.created_by
        WHERE t.book_id = $1
        ORDER BY t.date DESC, t.created_at DESC`,
-      [bookId]
+      [req.book.id]
     );
-    const transactions = rows.map(t => ({
-      ...t,
-      customFields: t.custom_fields ? (() => { try { return JSON.parse(t.custom_fields); } catch { return {}; } })() : {},
-    }));
-    res.json({ transactions, my_role: myRole });
+    const transactions = rows.map((t) => ({ ...t, customFields: parseCustom(t) }));
+    res.json({ transactions, my_role: req.book.role });
   } catch (err) {
     console.error('[transactions GET]', err.message);
     res.status(500).json({ error: 'Failed to fetch transactions' });
@@ -95,42 +53,29 @@ router.get('/', auth, async (req, res) => {
 });
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/transactions/upload
-// Upload bill attachments (up to 4 images/PDFs) → returns { urls: [...] }
-router.post('/upload', auth, upload.array('attachments', 4), async (req, res) => {
-  const { businessId, bookId } = req.params;
-  if (!await canWriteBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-  if (!req.files || req.files.length === 0)
-    return res.status(400).json({ error: 'No files uploaded' });
-  const urls = req.files.map((f) => `/uploads/${f.filename}`);
-  res.json({ urls });
+// Disabled: attachments are temporarily turned off. No file is read or stored.
+router.post('/upload', auth, requireBook('write'), (req, res) => {
+  res.status(410).json(ATTACHMENTS_DISABLED);
 });
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/transactions
-router.post('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  const { type, amount, date, party, remarks, category, payment_mode, attachments, customFields, created_at } = req.body;
+router.post('/', auth, requireBook('write'), async (req, res) => {
+  const { value: e, error } = validateEntry(req.body);
+  if (error) return res.status(400).json({ error });
+
   const userId = req.user.userId;
-
-  if (!type || !amount || !date)
-    return res.status(400).json({ error: 'type, amount, date required' });
-  if (!['IN', 'OUT'].includes(type))
-    return res.status(400).json({ error: 'type must be IN or OUT' });
-  if (!await canWriteBook(userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
   const id = makeId();
   try {
-    const customFieldsJson = customFields && typeof customFields === 'object' ? JSON.stringify(customFields) : null;
+    // New entries never carry attachments while the feature is disabled.
     const { rows } = await db.query(
       `INSERT INTO transactions (id, book_id, type, amount, date, party, remarks, category, payment_mode, attachments, custom_fields, created_by, created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, COALESCE($13, NOW())) RETURNING *`,
-      [id, bookId, type, parseFloat(amount), date, party || null, remarks || null, category || null, payment_mode || null, toAttachmentsJson(attachments), customFieldsJson, userId, created_at || null]
+      [id, req.book.id, e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, null,
+        e.customFields ? JSON.stringify(e.customFields) : null, userId, e.created_at]
     );
     const txn = rows[0];
     const userRow = await db.query('SELECT name FROM users WHERE id = $1', [userId]);
-    const parsed = { ...txn, customFields: txn.custom_fields ? (() => { try { return JSON.parse(txn.custom_fields); } catch { return {}; } })() : {} };
-    res.status(201).json({ transaction: { ...parsed, created_by_name: userRow.rows[0]?.name || null } });
+    res.status(201).json({ transaction: { ...txn, customFields: parseCustom(txn), created_by_name: userRow.rows[0]?.name || null } });
   } catch (err) {
     console.error('[transactions POST]', err.message);
     res.status(500).json({ error: 'Failed to add transaction' });
@@ -138,28 +83,27 @@ router.post('/', auth, async (req, res) => {
 });
 
 // PATCH /api/businesses/:businessId/cashbooks/:bookId/transactions/:txnId
-router.patch('/:txnId', auth, async (req, res) => {
-  const { businessId, bookId, txnId } = req.params;
-  const userId = req.user.userId;
-
-  if (!await canWriteBook(userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
-  const { type, amount, date, party, remarks, category, payment_mode, attachments, customFields, created_at } = req.body;
-  if (!type || !amount || !date)
-    return res.status(400).json({ error: 'type, amount, date required' });
+router.patch('/:txnId', auth, requireBook('write'), async (req, res) => {
+  const { value: e, error } = validateEntry(req.body);
+  if (error) return res.status(400).json({ error });
 
   try {
-    const customFieldsJson = customFields && typeof customFields === 'object' ? JSON.stringify(customFields) : null;
+    const { rows: current } = await db.query(
+      'SELECT attachments FROM transactions WHERE id = $1 AND book_id = $2', [req.params.txnId, req.book.id]
+    );
+    if (!current.length) return res.status(404).json({ error: 'Transaction not found' });
+    const attachments = keepExistingAttachments(current[0].attachments,
+      Object.prototype.hasOwnProperty.call(req.body, 'attachments') ? req.body.attachments : undefined);
+
     const { rows } = await db.query(
-      `UPDATE transactions SET type=$1, amount=$2, date=$3, party=$4, remarks=$5, category=$6, payment_mode=$7, attachments=$8, custom_fields=$9, created_at=COALESCE($12, created_at)
-       WHERE id=$10 AND book_id=$11 RETURNING *`,
-      [type, parseFloat(amount), date, party || null, remarks || null, category || null, payment_mode || null, toAttachmentsJson(attachments), customFieldsJson, txnId, bookId, created_at || null]
+      `UPDATE transactions SET type=$1, amount=$2, date=$3, party=$4, remarks=$5, category=$6, payment_mode=$7, attachments=$8, custom_fields=$9, created_at=COALESCE($10, created_at)
+       WHERE id=$11 AND book_id=$12 RETURNING *`,
+      [e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, attachments,
+        e.customFields ? JSON.stringify(e.customFields) : null, e.created_at, req.params.txnId, req.book.id]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'Transaction not found' });
     const txn = rows[0];
-    const parsed = { ...txn, customFields: txn.custom_fields ? (() => { try { return JSON.parse(txn.custom_fields); } catch { return {}; } })() : {} };
-    res.json({ transaction: parsed });
+    res.json({ transaction: { ...txn, customFields: parseCustom(txn) } });
   } catch (err) {
     console.error('[transactions PATCH]', err.message);
     res.status(500).json({ error: 'Failed to update transaction' });
@@ -167,13 +111,9 @@ router.patch('/:txnId', auth, async (req, res) => {
 });
 
 // DELETE /api/businesses/:businessId/cashbooks/:bookId/transactions/:txnId
-router.delete('/:txnId', auth, async (req, res) => {
-  const { businessId, bookId, txnId } = req.params;
-  if (!await canWriteBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+router.delete('/:txnId', auth, requireBook('write'), async (req, res) => {
   try {
-    await db.query('DELETE FROM transactions WHERE id = $1 AND book_id = $2', [txnId, bookId]);
+    await db.query('DELETE FROM transactions WHERE id = $1 AND book_id = $2', [req.params.txnId, req.book.id]);
     res.json({ success: true });
   } catch (err) {
     console.error('[transactions DELETE]', err.message);
@@ -183,11 +123,7 @@ router.delete('/:txnId', auth, async (req, res) => {
 
 // GET /api/businesses/:businessId/cashbooks/:bookId/transactions/sample-csv
 // Download a sample CSV template for bulk import
-router.get('/sample-csv', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  if (!await canReadBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+router.get('/sample-csv', auth, requireBook('read'), (req, res) => {
   const header = 'Date,Time,Remark,Party,Category,Mode,Cash In,Cash Out';
   const row1 = '2024-04-11,10:05 PM,Cash at 67-FM office,AS,General,Cash,,250000';
   const row2 = '2024-06-20,02:48 PM,To Arsh Cash for FM,AS,General,Cash,,450000';
@@ -201,50 +137,35 @@ router.get('/sample-csv', auth, async (req, res) => {
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/transactions/bulk
 // Bulk import transactions from CSV/Excel
-router.post('/bulk', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
+router.post('/bulk', auth, requireBook('write'), async (req, res) => {
   const userId = req.user.userId;
-  const { entries } = req.body;
+  const { entries } = req.body || {};
 
   if (!entries || !Array.isArray(entries) || entries.length === 0)
     return res.status(400).json({ error: 'entries array is required' });
   if (entries.length > 500)
     return res.status(400).json({ error: 'Maximum 500 entries allowed per import' });
-  if (!await canWriteBook(userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
 
   const results = { imported: 0, failed: 0, errors: [] };
 
   for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
+    const { value: e, error } = validateEntry(entries[i]);
+    if (error) {
+      results.failed++;
+      results.errors.push({ row: i + 1, error });
+      continue;
+    }
     try {
-      if (!e.type || !['IN', 'OUT'].includes(e.type)) {
-        results.failed++;
-        results.errors.push({ row: i + 1, error: 'type must be IN or OUT' });
-        continue;
-      }
-      const amount = parseFloat(e.amount);
-      if (!amount || isNaN(amount) || amount <= 0) {
-        results.failed++;
-        results.errors.push({ row: i + 1, error: 'Invalid amount' });
-        continue;
-      }
-      if (!e.date) {
-        results.failed++;
-        results.errors.push({ row: i + 1, error: 'Date is required' });
-        continue;
-      }
-
-      const id = makeId();
       await db.query(
         `INSERT INTO transactions (id, book_id, type, amount, date, party, remarks, category, payment_mode, created_by, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, COALESCE($11, NOW()))`,
-        [id, bookId, e.type, amount, e.date, e.party || null, e.remarks || null, e.category || null, e.payment_mode || null, userId, e.created_at || null]
+        [makeId(), req.book.id, e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, userId, e.created_at]
       );
       results.imported++;
     } catch (err) {
+      console.error('[transactions bulk] row', i + 1, err.message);
       results.failed++;
-      results.errors.push({ row: i + 1, error: err.message });
+      results.errors.push({ row: i + 1, error: 'Could not save this row' });
     }
   }
 

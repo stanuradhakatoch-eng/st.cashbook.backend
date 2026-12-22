@@ -1,60 +1,56 @@
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+require('./utils/asyncErrors'); // must run before any router is created
 
 const express      = require('express');
 const cors         = require('cors');
 const cookieParser = require('cookie-parser');
 const { execSync } = require('child_process');
+const { IS_PROD, ALLOWED_ORIGINS } = require('./config/security'); // throws if JWT_SECRET is missing/weak
 const { syncAll }  = require('./models');
 const { verifyConnection } = require('./services/emailService');
 
 const app  = express();
 const PORT = process.env.PORT || 3001;
 
-// ── Middleware ────────────────────────────────────────────────
-// Extra origins can be added via env (comma-separated) without a code change:
-//   CORS_ORIGINS=https://foo.com,https://bar.com
-const ENV_ORIGINS = (process.env.CORS_ORIGINS || '')
-  .split(',').map((s) => s.trim()).filter(Boolean);
+// Behind Render's proxy the client IP is in X-Forwarded-For (used by rate limits).
+const TRUST_PROXY = process.env.TRUST_PROXY ?? (IS_PROD ? '1' : '');
+if (TRUST_PROXY !== '') app.set('trust proxy', /^\d+$/.test(TRUST_PROXY) ? Number(TRUST_PROXY) : TRUST_PROXY);
+app.disable('x-powered-by');
 
-const ALLOWED_ORIGINS = [
-  'http://localhost:5173',
-  'http://localhost:4173',
-  'http://localhost:8081',
-  'http://localhost:8082',
-  'http://localhost:8083',
-  'http://localhost:19006',
-  'https://cashbook-mykd.onrender.com',
-  'https://cashbook-ejj2.onrender.com',
-  'https://cashbook-app-83p6.onrender.com', // deployed web app
-  ...ENV_ORIGINS,
-];
-
-function isAllowedOrigin(origin) {
-  if (ALLOWED_ORIGINS.includes(origin)) return true;
-  // Allow any Render-hosted frontend (*.onrender.com) so new deploys don't break CORS.
-  if (/^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin)) return true;
-  return false;
-}
-
-app.use(cors({
-  origin: (origin, cb) => {
-    if (!origin) return cb(null, true);                 // non-browser (curl, Postman, etc.)
-    if (isAllowedOrigin(origin)) return cb(null, origin); // reflect exact origin — required when credentials:'include'
-    cb(new Error(`CORS: ${origin} not allowed`));
-  },
-  credentials: true,
-}));
-app.use(cookieParser());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use('/uploads', express.static(__dirname + '/uploads'));
-
+// ── CORS: explicit allowlist only ─────────────────────────────
+// Add origins with CORS_ORIGINS=https://foo.com,https://bar.com (no wildcards).
+// Browser requests from any other origin are refused before reaching a route,
+// which also blocks cross-site form posts (CSRF).
 app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+  const origin = req.headers.origin;
+  if (!origin || ALLOWED_ORIGINS.has(origin)) return next();
+  return res.status(403).json({ error: 'Origin not allowed' });
+});
+app.use(cors({ origin: (origin, cb) => cb(null, origin || false), credentials: true }));
+
+// ── Security headers ──────────────────────────────────────────
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'same-origin',
+  });
+  if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store'); // financial data: never cached
+  next();
+});
+
+app.use(cookieParser());
+app.use(express.json({ limit: '1mb' }));
+
+// Request log without tokens or query strings
+app.use((req, res, next) => {
+  const p = req.path.replace(/^(\/api\/invitations\/)[^/]+/, '$1<token>');
+  console.log(`[${new Date().toISOString()}] ${req.method} ${p}`);
   next();
 });
 
 // ── Routes ────────────────────────────────────────────────────
+app.use('/uploads', require('./routes/files')); // login + permission required (was public)
 app.use('/api/auth',       require('./routes/auth'));
 app.use('/api/businesses', require('./routes/businesses'));
 app.use('/api/businesses/:businessId/cashbooks',                              require('./routes/cashbooks'));
@@ -73,9 +69,18 @@ app.get('/api/health', (req, res) => {
 
 // ── 404 / Error handlers ──────────────────────────────────────
 app.use((req, res) => res.status(404).json({ error: `${req.method} ${req.path} not found` }));
+// eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  console.error('[Error]', err.message);
-  res.status(500).json({ error: 'Internal server error' });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' });
+  if (err.type === 'entity.too.large')    return res.status(413).json({ error: 'Request body too large' });
+  console.error('[Error]', req.method, req.path, '-', err.message);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'Internal server error' }); // never send stack traces to clients
+});
+
+// Safety net: log instead of letting one stray rejection stop the server.
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason instanceof Error ? reason.message : reason);
 });
 
 // ── Startup: sync DB models first, then listen ────────────────
@@ -98,7 +103,7 @@ async function start() {
   });
 
   server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
+    if (err.code === 'EADDRINUSE' && !IS_PROD) {
       console.warn(`[server] Port ${PORT} in use — killing existing process...`);
       try {
         const out    = execSync(`netstat -ano | findstr :${PORT} | findstr LISTENING`, { encoding: 'utf8' });
@@ -118,4 +123,6 @@ async function start() {
   });
 }
 
-start();
+if (require.main === module) start();
+
+module.exports = { app, start };

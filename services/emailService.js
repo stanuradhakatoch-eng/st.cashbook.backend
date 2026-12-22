@@ -1,4 +1,5 @@
 const nodemailer = require('nodemailer');
+const { maskEmail } = require('../utils/mask');
 
 // Render (and some hosts) do NOT support outbound IPv6. Node often resolves the
 // SMTP host to an IPv6 address first, causing "connect ENETUNREACH <ipv6>".
@@ -9,9 +10,9 @@ try { require('dns').setDefaultResultOrder('ipv4first'); } catch { /* older Node
 console.log('[EMAIL-CONFIG] ──────────────────────────────────────');
 console.log('[EMAIL-CONFIG] SMTP_HOST:  ', process.env.SMTP_HOST || '(not set — default smtp.gmail.com)');
 console.log('[EMAIL-CONFIG] SMTP_PORT:  ', process.env.SMTP_PORT || '(not set — default 587)');
-console.log('[EMAIL-CONFIG] SMTP_USER:  ', process.env.SMTP_USER ? `SET (${process.env.SMTP_USER})` : '❌ NOT SET');
+console.log('[EMAIL-CONFIG] SMTP_USER:  ', process.env.SMTP_USER ? `SET (${maskEmail(process.env.SMTP_USER)})` : '❌ NOT SET');
 console.log('[EMAIL-CONFIG] SMTP_PASS:  ', process.env.SMTP_PASS ? 'SET (****)' : '❌ NOT SET');
-console.log('[EMAIL-CONFIG] SMTP_FROM:  ', process.env.SMTP_FROM || process.env.SMTP_USER || '(not set)');
+console.log('[EMAIL-CONFIG] SMTP_FROM:  ', (process.env.SMTP_FROM || process.env.SMTP_USER) ? 'SET' : '(not set)');
 console.log('[EMAIL-CONFIG] NODE_ENV:   ', process.env.NODE_ENV || '(not set)');
 console.log('[EMAIL-CONFIG] ──────────────────────────────────────');
 
@@ -36,7 +37,9 @@ function getTransporter() {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
     },
-    tls: { rejectUnauthorized: false },
+    // Verify the SMTP server's certificate. Set SMTP_ALLOW_INVALID_CERT=true only
+    // for a provider with a broken certificate (it allows interception).
+    tls: { rejectUnauthorized: process.env.SMTP_ALLOW_INVALID_CERT !== 'true' },
     // Without a timeout, a blocked port keeps the request "pending" forever.
     connectionTimeout: 10000, // TCP connect
     greetingTimeout: 10000,   // server greeting
@@ -205,7 +208,7 @@ function buildOtpText({ otp, recipient, expiryMins = 5 }) {
 
 // ── Main send function (Nodemailer only) ───────────────
 async function sendOtpEmail({ to, otp }) {
-  console.log(`[EMAIL] ── Sending OTP to: ${to} via SMTP (${process.env.SMTP_HOST || 'smtp.gmail.com'}:${SMTP_PORT}) ──`);
+  console.log(`[EMAIL] ── Sending OTP to: ${maskEmail(to)} via SMTP (${process.env.SMTP_HOST || 'smtp.gmail.com'}:${SMTP_PORT}) ──`);
 
   if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
     throw new Error('Email not configured — SMTP_USER / SMTP_PASS missing.');
@@ -232,7 +235,7 @@ async function sendOtpEmail({ to, otp }) {
         'X-Auto-Response-Suppress': 'All',
       },
     });
-    console.log(`[EMAIL] ✅ OTP sent via Nodemailer to ${to} | MessageId: ${info.messageId}`);
+    console.log(`[EMAIL] ✅ OTP sent via Nodemailer to ${maskEmail(to)} | MessageId: ${info.messageId}`);
     return info;
   } catch (err) {
     console.error(`[EMAIL] ❌ SMTP send failed:`, err.message);

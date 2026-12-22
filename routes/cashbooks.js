@@ -3,6 +3,14 @@ const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
 const { BookMember, BusinessMember, Category, PaymentMode, Party } = require('../models');
+const { requireBook, requireBusinessOwner } = require('../middleware/authorize');
+
+const ownerOnly = requireBusinessOwner();
+const nameError = (name, label) => {
+  if (typeof name !== 'string' || !name.trim()) return `${label} required`;
+  if (name.trim().length > 100) return `${label} is too long (max 100 characters)`;
+  return null;
+};
 
 // Signed sum of a book's entries. Cast because `amount` is single precision in
 // Postgres and would lose accuracy on large totals.
@@ -144,12 +152,11 @@ router.get('/summary', auth, async (req, res) => {
 });
 
 // POST /api/businesses/:businessId/cashbooks
-router.post('/', auth, async (req, res) => {
+router.post('/', auth, ownerOnly, async (req, res) => {
   const { businessId } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Book name required' });
-  if (!await ownsBusiness(req.user.userId, businessId))
-    return res.status(403).json({ error: 'Access denied' });
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Book name');
+  if (bad) return res.status(400).json({ error: bad });
 
   const id = makeId();
   try {
@@ -165,12 +172,11 @@ router.post('/', auth, async (req, res) => {
 });
 
 // PATCH /api/businesses/:businessId/cashbooks/:bookId — rename
-router.patch('/:bookId', auth, async (req, res) => {
+router.patch('/:bookId', auth, ownerOnly, async (req, res) => {
   const { businessId, bookId } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Name required' });
-  if (!await ownsBusiness(req.user.userId, businessId))
-    return res.status(403).json({ error: 'Access denied' });
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Name');
+  if (bad) return res.status(400).json({ error: bad });
 
   try {
     const { rows } = await db.query(
@@ -187,16 +193,15 @@ router.patch('/:bookId', auth, async (req, res) => {
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/duplicate
 // New book with the chosen settings of an existing one. Entries are not copied.
-router.post('/:bookId/duplicate', auth, async (req, res) => {
+router.post('/:bookId/duplicate', auth, ownerOnly, async (req, res) => {
   const { businessId, bookId } = req.params;
-  const { members, categories, paymentModes, party } = req.body.settings || {};
-  const name = req.body.name?.trim();
-  if (!name) return res.status(400).json({ error: 'Book name required' });
+  const { members, categories, paymentModes, party } = req.body?.settings || {};
+  const bad = nameError(req.body?.name, 'Book name');
+  if (bad) return res.status(400).json({ error: bad });
+  const name = req.body.name.trim();
 
   let newId = null;
   try {
-    if (!await ownsBusiness(req.user.userId, businessId))
-      return res.status(403).json({ error: 'Access denied' });
     if (!await findBook(businessId, bookId))
       return res.status(404).json({ error: 'Cashbook not found' });
     if (await bookNameTaken(businessId, name))
@@ -235,9 +240,9 @@ router.post('/:bookId/duplicate', auth, async (req, res) => {
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/move
 // Move a book, with its entries and members, to another business the user owns.
-router.post('/:bookId/move', auth, async (req, res) => {
+router.post('/:bookId/move', auth, ownerOnly, async (req, res) => {
   const { businessId, bookId } = req.params;
-  const { targetBusinessId } = req.body;
+  const { targetBusinessId } = req.body || {};
   const userId = req.user.userId;
   if (!targetBusinessId || targetBusinessId === businessId)
     return res.status(400).json({ error: 'Choose a different business' });
@@ -282,10 +287,8 @@ router.post('/:bookId/move', auth, async (req, res) => {
 });
 
 // DELETE /api/businesses/:businessId/cashbooks/:bookId
-router.delete('/:bookId', auth, async (req, res) => {
+router.delete('/:bookId', auth, ownerOnly, async (req, res) => {
   const { businessId, bookId } = req.params;
-  if (!await ownsBusiness(req.user.userId, businessId))
-    return res.status(403).json({ error: 'Access denied' });
 
   try {
     await db.query('DELETE FROM cashbooks WHERE id = $1 AND business_id = $2', [bookId, businessId]);
@@ -306,8 +309,9 @@ router.post('/:bookId/accept-invite', auth, async (req, res) => {
       `UPDATE book_members 
        SET invite_status = 'Accepted' 
        WHERE book_id = $1 AND user_id = $2 AND invite_status = 'Pending'
+         AND book_id IN (SELECT id FROM cashbooks WHERE business_id = $3)
        RETURNING *`,
-      [bookId, userId]
+      [bookId, userId, businessId]
     );
 
     if (rows.length === 0) {
@@ -322,8 +326,8 @@ router.post('/:bookId/accept-invite', auth, async (req, res) => {
 });
 
 // GET /api/businesses/:businessId/cashbooks/:bookId/settings
-router.get('/:bookId/settings', auth, async (req, res) => {
-  const { bookId } = req.params;
+router.get('/:bookId/settings', auth, requireBook('read'), async (req, res) => {
+  const bookId = req.book.id;
   try {
     const { rows: categories } = await db.query('SELECT * FROM categories WHERE book_id = $1 ORDER BY created_at ASC', [bookId]);
     const { rows: paymentModes } = await db.query('SELECT * FROM payment_modes WHERE book_id = $1 ORDER BY created_at ASC', [bookId]);
@@ -335,10 +339,12 @@ router.get('/:bookId/settings', auth, async (req, res) => {
 });
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/categories
-router.post('/:bookId/categories', auth, async (req, res) => {
-  const { bookId } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Category name required' });
+// Adding is allowed to anyone who can add entries (the entry form adds categories inline).
+router.post('/:bookId/categories', auth, requireBook('write'), async (req, res) => {
+  const bookId = req.book.id;
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Category name');
+  if (bad) return res.status(400).json({ error: bad });
 
   const id = 'cat_' + Date.now() + Math.random().toString(36).slice(2, 6);
   try {
@@ -354,10 +360,11 @@ router.post('/:bookId/categories', auth, async (req, res) => {
 });
 
 // POST /api/businesses/:businessId/cashbooks/:bookId/payment-modes
-router.post('/:bookId/payment-modes', auth, async (req, res) => {
-  const { bookId } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Payment mode name required' });
+router.post('/:bookId/payment-modes', auth, requireBook('write'), async (req, res) => {
+  const bookId = req.book.id;
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Payment mode name');
+  if (bad) return res.status(400).json({ error: bad });
 
   const id = 'pm_' + Date.now() + Math.random().toString(36).slice(2, 6);
   try {
@@ -373,10 +380,13 @@ router.post('/:bookId/payment-modes', auth, async (req, res) => {
 });
 
 // PATCH /api/businesses/:businessId/cashbooks/:bookId/categories/:id
-router.patch('/:bookId/categories/:id', auth, async (req, res) => {
-  const { bookId, id } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Category name required' });
+// Rename / delete: owner or Book Admin only.
+router.patch('/:bookId/categories/:id', auth, requireBook('admin'), async (req, res) => {
+  const { id } = req.params;
+  const bookId = req.book.id;
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Category name');
+  if (bad) return res.status(400).json({ error: bad });
 
   try {
     const { rows: catRows } = await db.query('SELECT name FROM categories WHERE id = $1 AND book_id = $2', [id, bookId]);
@@ -385,8 +395,8 @@ router.patch('/:bookId/categories/:id', auth, async (req, res) => {
     const newName = name.trim();
 
     const { rows } = await db.query(
-      'UPDATE categories SET name = $1 WHERE id = $2 RETURNING *',
-      [newName, id]
+      'UPDATE categories SET name = $1 WHERE id = $2 AND book_id = $3 RETURNING *',
+      [newName, id, bookId]
     );
 
     await db.query(
@@ -402,8 +412,9 @@ router.patch('/:bookId/categories/:id', auth, async (req, res) => {
 });
 
 // DELETE /api/businesses/:businessId/cashbooks/:bookId/categories/:id
-router.delete('/:bookId/categories/:id', auth, async (req, res) => {
-  const { bookId, id } = req.params;
+router.delete('/:bookId/categories/:id', auth, requireBook('admin'), async (req, res) => {
+  const { id } = req.params;
+  const bookId = req.book.id;
   try {
     await db.query('DELETE FROM categories WHERE id = $1 AND book_id = $2', [id, bookId]);
     res.json({ success: true });
@@ -414,10 +425,12 @@ router.delete('/:bookId/categories/:id', auth, async (req, res) => {
 });
 
 // PATCH /api/businesses/:businessId/cashbooks/:bookId/payment-modes/:id
-router.patch('/:bookId/payment-modes/:id', auth, async (req, res) => {
-  const { bookId, id } = req.params;
-  const { name } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Payment mode name required' });
+router.patch('/:bookId/payment-modes/:id', auth, requireBook('admin'), async (req, res) => {
+  const { id } = req.params;
+  const bookId = req.book.id;
+  const { name } = req.body || {};
+  const bad = nameError(name, 'Payment mode name');
+  if (bad) return res.status(400).json({ error: bad });
 
   try {
     const { rows: pmRows } = await db.query('SELECT name FROM payment_modes WHERE id = $1 AND book_id = $2', [id, bookId]);
@@ -426,8 +439,8 @@ router.patch('/:bookId/payment-modes/:id', auth, async (req, res) => {
     const newName = name.trim();
 
     const { rows } = await db.query(
-      'UPDATE payment_modes SET name = $1 WHERE id = $2 RETURNING *',
-      [newName, id]
+      'UPDATE payment_modes SET name = $1 WHERE id = $2 AND book_id = $3 RETURNING *',
+      [newName, id, bookId]
     );
 
     await db.query(
@@ -443,8 +456,9 @@ router.patch('/:bookId/payment-modes/:id', auth, async (req, res) => {
 });
 
 // DELETE /api/businesses/:businessId/cashbooks/:bookId/payment-modes/:id
-router.delete('/:bookId/payment-modes/:id', auth, async (req, res) => {
-  const { bookId, id } = req.params;
+router.delete('/:bookId/payment-modes/:id', auth, requireBook('admin'), async (req, res) => {
+  const { id } = req.params;
+  const bookId = req.book.id;
   try {
     await db.query('DELETE FROM payment_modes WHERE id = $1 AND book_id = $2', [id, bookId]);
     res.json({ success: true });

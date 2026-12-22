@@ -2,40 +2,21 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
+const { requireBook } = require('../middleware/authorize');
 
 function makeId() {
   return 'party_' + Date.now() + Math.random().toString(36).slice(2, 6);
 }
 
-async function ownsBook(userId, businessId, bookId) {
-  const { rows } = await db.query(
-    `SELECT c.id FROM cashbooks c
-     JOIN businesses b ON b.id = c.business_id
-     WHERE c.id = $1 AND b.user_id = $2`,
-    [bookId, userId]
-  );
-  return rows.length > 0;
-}
-
-async function canReadBook(userId, businessId, bookId) {
-  if (await ownsBook(userId, businessId, bookId)) return true;
-  const { rows } = await db.query(
-    'SELECT id FROM book_members WHERE book_id = $1 AND user_id = $2',
-    [bookId, userId]
-  );
-  return rows.length > 0;
-}
+const PARTY_TYPES = ['Customer', 'Supplier', 'Staff', 'Other'];
+const tooLong = (v, n) => v !== undefined && v !== null && String(v).length > n;
 
 // GET /api/businesses/:businessId/cashbooks/:bookId/parties
-router.get('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  if (!await canReadBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+router.get('/', auth, requireBook('read'), async (req, res) => {
   try {
     const { rows } = await db.query(
       'SELECT * FROM parties WHERE book_id = $1 ORDER BY name ASC',
-      [bookId]
+      [req.book.id]
     );
     res.json({ parties: rows });
   } catch (err) {
@@ -44,19 +25,19 @@ router.get('/', auth, async (req, res) => {
   }
 });
 
-// POST /api/businesses/:businessId/cashbooks/:bookId/parties
-router.post('/', auth, async (req, res) => {
-  const { businessId, bookId } = req.params;
-  const { name, mobile, email, partyType } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Party name required' });
-  if (!await ownsBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
+// POST /api/businesses/:businessId/cashbooks/:bookId/parties  (book owner only, as before)
+router.post('/', auth, requireBook('owner'), async (req, res) => {
+  const { name, mobile, email, partyType } = req.body || {};
+  if (typeof name !== 'string' || !name.trim()) return res.status(400).json({ error: 'Party name required' });
+  if (tooLong(name, 200) || tooLong(mobile, 20) || tooLong(email, 254))
+    return res.status(400).json({ error: 'Party details are too long' });
+  const type = PARTY_TYPES.includes(partyType) ? partyType : 'Customer';
 
   const id = makeId();
   try {
     const { rows } = await db.query(
       'INSERT INTO parties (id, book_id, name, mobile, email, party_type) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
-      [id, bookId, name.trim(), mobile || null, email || null, partyType || 'Customer']
+      [id, req.book.id, name.trim(), mobile || null, email || null, type]
     );
     res.status(201).json({ party: rows[0] });
   } catch (err) {
@@ -66,13 +47,9 @@ router.post('/', auth, async (req, res) => {
 });
 
 // DELETE /api/businesses/:businessId/cashbooks/:bookId/parties/:partyId
-router.delete('/:partyId', auth, async (req, res) => {
-  const { businessId, bookId, partyId } = req.params;
-  if (!await ownsBook(req.user.userId, businessId, bookId))
-    return res.status(403).json({ error: 'Access denied' });
-
+router.delete('/:partyId', auth, requireBook('owner'), async (req, res) => {
   try {
-    await db.query('DELETE FROM parties WHERE id = $1 AND book_id = $2', [partyId, bookId]);
+    await db.query('DELETE FROM parties WHERE id = $1 AND book_id = $2', [req.params.partyId, req.book.id]);
     res.json({ success: true });
   } catch (err) {
     console.error('[parties DELETE]', err.message);

@@ -2,16 +2,10 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
-const multer = require('multer');
-const path = require('path');
+const { requireBusinessOwner } = require('../middleware/authorize');
+const { acceptLogo, saveImage } = require('../utils/upload');
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, 'uploads/'),
-  filename: (req, file, cb) => {
-    cb(null, `business-${req.params.id}-${Date.now()}${path.extname(file.originalname)}`);
-  }
-});
-const upload = multer({ storage });
+const tooLong = (v, n) => v !== undefined && v !== null && String(v).length > n;
 
 function makeId() {
   return Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
@@ -61,8 +55,10 @@ router.get('/', auth, async (req, res) => {
 
 // POST /api/businesses — create a new business
 router.post('/', auth, async (req, res) => {
-  const { name, category, businessType, icon } = req.body;
-  if (!name?.trim()) return res.status(400).json({ error: 'Business name required' });
+  const { name, category, businessType, icon } = req.body || {};
+  if (typeof name !== 'string' || !name.trim()) return res.status(400).json({ error: 'Business name required' });
+  if (tooLong(name, 100) || tooLong(category, 100) || tooLong(businessType, 100) || tooLong(icon, 20))
+    return res.status(400).json({ error: 'Business details are too long' });
 
   const id = makeId();
   try {
@@ -80,7 +76,12 @@ router.post('/', auth, async (req, res) => {
 
 // PATCH /api/businesses/:id — update business name/details
 router.patch('/:id', auth, async (req, res) => {
-  const { name, category, businessType, subcategory, registration_type, address, staff_size, gstin, email, mobile, logo } = req.body;
+  const { name, category, businessType, subcategory, registration_type, address, staff_size, gstin, email, mobile, logo } = req.body || {};
+  if ([name, category, businessType, subcategory, registration_type, staff_size, gstin, mobile].some((v) => tooLong(v, 100)) || tooLong(address, 500) || tooLong(email, 254))
+    return res.status(400).json({ error: 'Business details are too long' });
+  // logo may only point at this business's own uploaded file (set by upload-logo)
+  if (logo && !String(logo).startsWith(`/uploads/business-${req.params.id}-`))
+    return res.status(400).json({ error: 'Invalid logo' });
   try {
     const { rows } = await db.query(
       `UPDATE businesses SET
@@ -107,9 +108,12 @@ router.patch('/:id', auth, async (req, res) => {
 });
 
 // POST /api/businesses/:id/upload-logo — upload business logo
-router.post('/:id/upload-logo', auth, upload.single('logo'), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const logoUrl = `/uploads/${req.file.filename}`;
+// Owner check runs BEFORE the file is read; the image is checked by content
+// (JPEG, PNG or WebP, max 2 MB) and saved under a random name.
+router.post('/:id/upload-logo', auth, requireBusinessOwner('id'), acceptLogo, async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Upload a JPEG, PNG or WebP image (max 2 MB)' });
+  const logoUrl = saveImage(req.file, `business-${req.params.id}`);
+  if (!logoUrl) return res.status(400).json({ error: 'File is not a valid JPEG, PNG or WebP image' });
   try {
     const { rows } = await db.query(
       `UPDATE businesses SET logo = $1 WHERE id = $2 AND user_id = $3 RETURNING *`,
@@ -129,7 +133,6 @@ router.delete('/:id', auth, async (req, res) => {
     await db.query('DELETE FROM businesses WHERE id = $1 AND user_id = $2', [req.params.id, req.user.userId]);
     res.json({ success: true });
   } catch (err) {
-    require('fs').writeFileSync('delete_error.txt', err.stack || err.message);
     console.error('[businesses DELETE]', err.message);
     res.status(500).json({ error: 'Failed to delete business' });
   }

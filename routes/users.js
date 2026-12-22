@@ -2,10 +2,15 @@ const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/authMiddleware');
 const { User } = require('../models');
+const { createLimiter, limit } = require('../utils/rateLimit');
+
+// Slows down harvesting of user details through lookups.
+const lookupLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 
 // GET /api/users/lookup?email=... OR ?mobile=...
-router.get('/lookup', auth, async (req, res) => {
-  const { email, mobile } = req.query;
+router.get('/lookup', auth, limit(lookupLimiter, (req) => req.user.userId, 'Too many lookups. Try again in a minute.'), async (req, res) => {
+  const email = typeof req.query.email === 'string' ? req.query.email : undefined;
+  const mobile = typeof req.query.mobile === 'string' ? req.query.mobile : undefined;
 
   if (email) {
     const user = await User.findByEmail(email.toLowerCase().trim());

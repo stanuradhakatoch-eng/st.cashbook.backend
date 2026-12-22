@@ -1,4 +1,5 @@
 const twilio = require('twilio');
+const { maskMobile } = require('../utils/mask');
 
 async function sendOtpSms({ to }) {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
@@ -15,10 +16,10 @@ async function sendOtpSms({ to }) {
       to: to,
       channel: 'sms'
     });
-    console.log(`[SMS] ✅ OTP requested via Twilio Verify to ${to} | SID: ${verification.sid}`);
+    console.log(`[SMS] OTP requested via Twilio Verify to ${maskMobile(to)} | SID: ${verification.sid}`);
     return true;
   } catch (err) {
-    console.error(`[SMS ERROR] Failed to send Twilio Verify SMS to ${to}: ${err.message}`);
+    console.error(`[SMS ERROR] Failed to send Twilio Verify SMS to ${maskMobile(to)}: ${err.message}`);
     throw err;
   }
 }
@@ -38,10 +39,10 @@ async function verifyOtpSms({ to, code }) {
       to: to,
       code: code
     });
-    console.log(`[SMS] Twilio Verify check for ${to} | Status: ${verificationCheck.status}`);
+    console.log(`[SMS] Twilio Verify check for ${maskMobile(to)} | Status: ${verificationCheck.status}`);
     return verificationCheck.status === 'approved';
   } catch (err) {
-    console.error(`[SMS ERROR] Failed to check Twilio Verify OTP for ${to}: ${err.message}`);
+    console.error(`[SMS ERROR] Failed to check Twilio Verify OTP for ${maskMobile(to)}: ${err.message}`);
     throw err;
   }
 }
