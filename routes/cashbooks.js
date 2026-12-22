@@ -2,6 +2,31 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
+const { BookMember, BusinessMember, Category, PaymentMode, Party } = require('../models');
+
+// Signed sum of a book's entries. Cast because `amount` is single precision in
+// Postgres and would lose accuracy on large totals.
+const NET_BALANCE_SQL = `(SELECT COALESCE(SUM(CAST(CASE WHEN t.type = 'IN' THEN t.amount ELSE -t.amount END AS DOUBLE PRECISION)), 0)
+            FROM transactions t WHERE t.book_id = c.id) AS net_balance`;
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+async function findBook(businessId, bookId) {
+  const { rows } = await db.query(
+    'SELECT * FROM cashbooks WHERE id = $1 AND business_id = $2',
+    [bookId, businessId]
+  );
+  return rows[0] || null;
+}
+
+async function bookNameTaken(businessId, name) {
+  const { rows } = await db.query(
+    'SELECT id FROM cashbooks WHERE business_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1',
+    [businessId, name]
+  );
+  return rows.length > 0;
+}
 
 function makeId() {
   return 'book_' + Date.now() + Math.random().toString(36).slice(2, 6);
@@ -45,6 +70,7 @@ router.get('/', auth, async (req, res) => {
       const result = await db.query(
         `SELECT c.*,
            (SELECT COUNT(*) FROM transactions t WHERE t.book_id = c.id) AS transaction_count,
+           ${NET_BALANCE_SQL},
            (SELECT COUNT(*) FROM book_members bm WHERE bm.book_id = c.id) + 1 AS member_count
          FROM cashbooks c WHERE c.business_id = $1 ORDER BY c.created_at ASC`,
         [businessId]
@@ -54,6 +80,7 @@ router.get('/', auth, async (req, res) => {
       const result = await db.query(
         `SELECT c.*,
            (SELECT COUNT(*) FROM transactions t WHERE t.book_id = c.id) AS transaction_count,
+           ${NET_BALANCE_SQL},
            (SELECT COUNT(*) FROM book_members bm2 WHERE bm2.book_id = c.id) + 1 AS member_count,
            bm.invite_status AS my_invite_status,
            u.name AS invited_by_name
@@ -66,10 +93,53 @@ router.get('/', auth, async (req, res) => {
       );
       rows = result.rows;
     }
-    res.json({ cashbooks: rows });
+    res.json({ cashbooks: rows.map((b) => ({ ...b, net_balance: round2(b.net_balance) })) });
   } catch (err) {
     console.error('[cashbooks GET]', err.message);
     res.status(500).json({ error: 'Failed to fetch cashbooks' });
+  }
+});
+
+// GET /api/businesses/:businessId/cashbooks/summary?from=YYYY-MM-DD&to=YYYY-MM-DD
+// Cash in / cash out / net across every book the user can see. Both dates are optional.
+router.get('/summary', auth, async (req, res) => {
+  const { businessId } = req.params;
+  const { from, to } = req.query;
+  const userId = req.user.userId;
+
+  if ((from && !isDate(from)) || (to && !isDate(to)))
+    return res.status(400).json({ error: 'from and to must be YYYY-MM-DD' });
+
+  try {
+    const isOwner = await ownsBusiness(userId, businessId);
+    if (!isOwner && !await hasAnyAccess(userId, businessId))
+      return res.status(403).json({ error: 'Access denied' });
+
+    const params = [businessId];
+    let where = 'c.business_id = $1';
+    if (!isOwner) {
+      params.push(userId);
+      where += ` AND EXISTS (SELECT 1 FROM book_members bm WHERE bm.book_id = c.id
+                  AND bm.user_id = $${params.length} AND bm.invite_status = 'Accepted')`;
+    }
+    if (from) { params.push(from); where += ` AND t.date >= $${params.length}`; }
+    if (to)   { params.push(to);   where += ` AND t.date <= $${params.length}`; }
+
+    const { rows } = await db.query(
+      `SELECT
+         COALESCE(SUM(CAST(CASE WHEN t.type = 'IN'  THEN t.amount ELSE 0 END AS DOUBLE PRECISION)), 0) AS total_in,
+         COALESCE(SUM(CAST(CASE WHEN t.type = 'OUT' THEN t.amount ELSE 0 END AS DOUBLE PRECISION)), 0) AS total_out
+       FROM transactions t
+       JOIN cashbooks c ON c.id = t.book_id
+       WHERE ${where}`,
+      params
+    );
+    const cashIn = round2(rows[0]?.total_in);
+    const cashOut = round2(rows[0]?.total_out);
+    res.json({ cashIn, cashOut, netBalance: round2(cashIn - cashOut) });
+  } catch (err) {
+    console.error('[cashbooks summary GET]', err.message);
+    res.status(500).json({ error: 'Failed to fetch summary' });
   }
 });
 
@@ -112,6 +182,102 @@ router.patch('/:bookId', auth, async (req, res) => {
   } catch (err) {
     console.error('[cashbooks PATCH]', err.message);
     res.status(500).json({ error: 'Failed to rename cashbook' });
+  }
+});
+
+// POST /api/businesses/:businessId/cashbooks/:bookId/duplicate
+// New book with the chosen settings of an existing one. Entries are not copied.
+router.post('/:bookId/duplicate', auth, async (req, res) => {
+  const { businessId, bookId } = req.params;
+  const { members, categories, paymentModes, party } = req.body.settings || {};
+  const name = req.body.name?.trim();
+  if (!name) return res.status(400).json({ error: 'Book name required' });
+
+  let newId = null;
+  try {
+    if (!await ownsBusiness(req.user.userId, businessId))
+      return res.status(403).json({ error: 'Access denied' });
+    if (!await findBook(businessId, bookId))
+      return res.status(404).json({ error: 'Cashbook not found' });
+    if (await bookNameTaken(businessId, name))
+      return res.status(409).json({ error: 'A book with this name already exists.' });
+
+    const id = makeId();
+    const { rows } = await db.query(
+      'INSERT INTO cashbooks (id, business_id, name) VALUES ($1, $2, $3) RETURNING *',
+      [id, businessId, name]
+    );
+    newId = id;
+
+    const sources = [
+      [members, BookMember], [categories, Category], [paymentModes, PaymentMode], [party, Party],
+    ];
+    let memberCount = 1;
+    for (const [enabled, Model] of sources) {
+      if (!enabled) continue;
+      for (const row of await Model.findByBook(bookId)) {
+        const { id: _id, book_id: _bookId, ...fields } = row;
+        await Model.create({ ...fields, book_id: newId });
+        if (Model === BookMember) memberCount++;
+      }
+    }
+
+    res.status(201).json({
+      cashbook: { ...rows[0], transaction_count: 0, net_balance: 0, member_count: memberCount },
+    });
+  } catch (err) {
+    console.error('[cashbooks duplicate POST]', err.message);
+    // Don't leave a half-copied book behind (copied rows cascade)
+    if (newId) await db.query('DELETE FROM cashbooks WHERE id = $1', [newId]).catch(() => {});
+    res.status(500).json({ error: 'Failed to duplicate cashbook' });
+  }
+});
+
+// POST /api/businesses/:businessId/cashbooks/:bookId/move
+// Move a book, with its entries and members, to another business the user owns.
+router.post('/:bookId/move', auth, async (req, res) => {
+  const { businessId, bookId } = req.params;
+  const { targetBusinessId } = req.body;
+  const userId = req.user.userId;
+  if (!targetBusinessId || targetBusinessId === businessId)
+    return res.status(400).json({ error: 'Choose a different business' });
+
+  try {
+    if (!await ownsBusiness(userId, businessId) || !await ownsBusiness(userId, targetBusinessId))
+      return res.status(403).json({ error: 'Access denied' });
+    const book = await findBook(businessId, bookId);
+    if (!book) return res.status(404).json({ error: 'Cashbook not found' });
+    if (await bookNameTaken(targetBusinessId, book.name))
+      return res.status(409).json({ error: `That business already has a book named "${book.name}".` });
+
+    await db.query(
+      'UPDATE cashbooks SET business_id = $1 WHERE id = $2 AND business_id = $3',
+      [targetBusinessId, bookId, businessId]
+    );
+
+    // Book members keep access, so list them in the target business team too.
+    // Non-fatal: the move itself is already done.
+    try {
+      for (const m of await BookMember.findByBook(bookId)) {
+        const match = m.user_id ? { user_id: m.user_id }
+          : m.email ? { email: m.email }
+          : m.mobile ? { mobile: m.mobile } : null;
+        if (!match || m.user_id === userId) continue;
+        if (await BusinessMember.findOne({ business_id: targetBusinessId, ...match })) continue;
+        await BusinessMember.create({
+          business_id: targetBusinessId, user_id: m.user_id, name: m.name,
+          mobile: m.mobile, email: m.email, role: 'Employee',
+          invite_status: m.invite_status, invited_by: userId,
+        });
+      }
+    } catch (e) {
+      console.warn('[cashbooks move POST] business-team sync skipped:', e.message);
+    }
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[cashbooks move POST]', err.message);
+    res.status(500).json({ error: 'Failed to move cashbook' });
   }
 });
 
