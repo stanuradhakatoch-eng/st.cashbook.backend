@@ -4,6 +4,9 @@ const db = require('../db');
 const auth = require('../middleware/authMiddleware');
 const { requireBusinessOwner } = require('../middleware/authorize');
 const { acceptLogo, saveImage } = require('../utils/upload');
+const sheets = require('../services/sheets/client');
+const sheetRepo = require('../services/sheets/transactionRepo');
+const { SheetsError } = require('../services/sheets/errors');
 
 const tooLong = (v, n) => v !== undefined && v !== null && String(v).length > n;
 
@@ -130,10 +133,25 @@ router.post('/:id/upload-logo', auth, requireBusinessOwner('id'), acceptLogo, as
 // DELETE /api/businesses/:id
 router.delete('/:id', auth, async (req, res) => {
   try {
+    if (sheets.config().useSheets) {
+      // Mark this business's sheet entries deleted (kept for audit) first.
+      const { rows: books } = await db.query(
+        'SELECT c.id FROM cashbooks c JOIN businesses b ON b.id = c.business_id WHERE b.id = $1 AND b.user_id = $2',
+        [req.params.id, req.user.userId]
+      );
+      if (books.length) {
+        const at = new Date().toISOString();
+        await sheetRepo.updateBooks({
+          bookIds: books.map((x) => x.id), userId: req.user.userId,
+          change: () => ({ status: 'deleted', deleted_at: at, deleted_by: req.user.userId }),
+        });
+      }
+    }
     await db.query('DELETE FROM businesses WHERE id = $1 AND user_id = $2', [req.params.id, req.user.userId]);
     res.json({ success: true });
   } catch (err) {
     console.error('[businesses DELETE]', err.message);
+    if (err instanceof SheetsError) return res.status(err.httpStatus).json({ error: err.userMessage, code: 'STORAGE_UNAVAILABLE' });
     res.status(500).json({ error: 'Failed to delete business' });
   }
 });

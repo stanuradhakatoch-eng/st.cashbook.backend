@@ -47,7 +47,9 @@ function allows(access, level) {
 // has no (or not enough) access.
 function requireBook(level) {
   return async (req, res, next) => {
-    const { businessId, bookId } = req.params;
+    // req.bookTarget is set only by the /api/transactions routes, which take
+    // the business and book from the query string after validating them.
+    const { businessId, bookId } = req.bookTarget || req.params;
     const access = await getBookAccess(req.user.userId, businessId, bookId);
     if (!access) return res.status(404).json({ error: 'Cashbook not found' });
     if (!allows(access, level)) return res.status(403).json({ error: 'Access denied' });

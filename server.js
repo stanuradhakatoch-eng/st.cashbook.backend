@@ -55,6 +55,7 @@ app.use('/api/auth',       require('./routes/auth'));
 app.use('/api/businesses', require('./routes/businesses'));
 app.use('/api/businesses/:businessId/cashbooks',                              require('./routes/cashbooks'));
 app.use('/api/businesses/:businessId/cashbooks/:bookId/transactions',         require('./routes/transactions'));
+app.use('/api/transactions', require('./routes/transactions').flat); // same handlers, ?businessId=&bookId=
 app.use('/api/businesses/:businessId/cashbooks/:bookId/parties',              require('./routes/parties'));
 app.use('/api/businesses/:businessId/cashbooks/:bookId/members',              require('./routes/members'));
 app.use('/api/businesses/:businessId/cashbooks/:bookId/invitations',          require('./routes/bookInvitations'));
@@ -90,6 +91,17 @@ async function start() {
   } catch (err) {
     console.error('[startup] DB sync failed:', err.message);
     process.exit(1);
+  }
+
+  // Google Sheets check — best-effort, never blocks startup. Transaction
+  // routes answer 503 until the spreadsheet is reachable.
+  const sheetsCfg = require('./services/sheets/client').config();
+  console.log(`[startup] Transaction storage: ${sheetsCfg.store}`);
+  if (sheetsCfg.useSheets) {
+    if (!sheetsCfg.ok) console.warn('[startup] Google Sheets is not configured:', sheetsCfg.problems.join('; '));
+    else require('./services/sheets/transactionRepo').ensureReady()
+      .then(() => console.log('[startup] Google Sheets ready (sheet:', sheetsCfg.sheetName + ')'))
+      .catch((e) => console.warn('[startup] Google Sheets not ready (non-fatal):', e.kind));
   }
 
   // SMTP verify — best-effort, never blocks server startup

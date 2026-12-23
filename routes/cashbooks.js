@@ -4,6 +4,22 @@ const db = require('../db');
 const auth = require('../middleware/authMiddleware');
 const { BookMember, BusinessMember, Category, PaymentMode, Party } = require('../models');
 const { requireBook, requireBusinessOwner } = require('../middleware/authorize');
+const sheets = require('../services/sheets/client');
+const repo = require('../services/sheets/transactionRepo');
+const { SheetsError } = require('../services/sheets/errors');
+
+// With TRANSACTION_STORE=sheets, new entries live in Google Sheets and older
+// ones in PostgreSQL, so totals add both. Changes that touch a book's entries
+// (rename a category, delete a book) update the sheet first: if Google is
+// unreachable nothing is changed and the user is asked to try again.
+const sheetsOn = () => sheets.config().useSheets;
+function storageError(res, err, fallback) {
+  if (err instanceof SheetsError) {
+    if (err.kind === 'rate_limit') res.set('Retry-After', String(Math.ceil((err.retryAfterMs || 10000) / 1000)));
+    return res.status(err.httpStatus).json({ error: err.userMessage, code: err.kind === 'rate_limit' ? 'RATE_LIMITED' : 'STORAGE_UNAVAILABLE' });
+  }
+  return res.status(500).json({ error: fallback });
+}
 
 const ownerOnly = requireBusinessOwner();
 const nameError = (name, label) => {
@@ -101,7 +117,22 @@ router.get('/', auth, async (req, res) => {
       );
       rows = result.rows;
     }
-    res.json({ cashbooks: rows.map((b) => ({ ...b, net_balance: round2(b.net_balance) })) });
+    let cashbooks = rows.map((b) => ({ ...b, net_balance: round2(b.net_balance) }));
+    if (sheetsOn() && cashbooks.length) {
+      try {
+        const stats = await repo.statsByBook(cashbooks.map((b) => b.id));
+        cashbooks = cashbooks.map((b) => ({
+          ...b,
+          transaction_count: String(Number(b.transaction_count || 0) + (stats[b.id]?.count || 0)),
+          net_balance: round2(b.net_balance + (stats[b.id]?.net || 0)),
+        }));
+      } catch (e) {
+        // The list still opens; balances show as unavailable.
+        console.warn('[cashbooks GET] sheet totals unavailable:', e.kind || e.message);
+        cashbooks = cashbooks.map((b) => ({ ...b, net_balance: null, balance_unavailable: true }));
+      }
+    }
+    res.json({ cashbooks });
   } catch (err) {
     console.error('[cashbooks GET]', err.message);
     res.status(500).json({ error: 'Failed to fetch cashbooks' });
@@ -142,12 +173,26 @@ router.get('/summary', auth, async (req, res) => {
        WHERE ${where}`,
       params
     );
-    const cashIn = round2(rows[0]?.total_in);
-    const cashOut = round2(rows[0]?.total_out);
+    let cashIn = Number(rows[0]?.total_in) || 0;
+    let cashOut = Number(rows[0]?.total_out) || 0;
+    if (sheetsOn()) {
+      const { rows: books } = await db.query(
+        isOwner ? 'SELECT c.id FROM cashbooks c WHERE c.business_id = $1'
+          : `SELECT c.id FROM cashbooks c WHERE c.business_id = $1 AND EXISTS (SELECT 1 FROM book_members bm
+              WHERE bm.book_id = c.id AND bm.user_id = $2 AND bm.invite_status = 'Accepted')`,
+        isOwner ? [businessId] : [businessId, userId]
+      );
+      if (books.length) {
+        const t = await repo.totals(books.map((b) => b.id), { from, to });
+        cashIn += t.cashIn; cashOut += t.cashOut;
+      }
+    }
+    cashIn = round2(cashIn);
+    cashOut = round2(cashOut);
     res.json({ cashIn, cashOut, netBalance: round2(cashIn - cashOut) });
   } catch (err) {
     console.error('[cashbooks summary GET]', err.message);
-    res.status(500).json({ error: 'Failed to fetch summary' });
+    storageError(res, err, 'Failed to fetch summary');
   }
 });
 
@@ -260,6 +305,13 @@ router.post('/:bookId/move', auth, ownerOnly, async (req, res) => {
       [targetBusinessId, bookId, businessId]
     );
 
+    if (sheetsOn()) {
+      // Sheet rows are found by book_id, so this is bookkeeping only: the move
+      // is already effective. Logged and skipped if Google is unreachable.
+      repo.updateBooks({ bookIds: [bookId], userId, includeDeleted: true, change: (t) => (t.business_id === targetBusinessId ? null : { business_id: targetBusinessId }) })
+        .catch((e) => console.warn('[cashbooks move POST] sheet business_id not updated:', e.kind || e.message));
+    }
+
     // Book members keep access, so list them in the target business team too.
     // Non-fatal: the move itself is already done.
     try {
@@ -291,11 +343,16 @@ router.delete('/:bookId', auth, ownerOnly, async (req, res) => {
   const { businessId, bookId } = req.params;
 
   try {
+    if (sheetsOn() && await findBook(businessId, bookId)) {
+      // Keep the rows for audit, marked deleted, before the book goes away.
+      const at = new Date().toISOString();
+      await repo.updateBooks({ bookIds: [bookId], userId: req.user.userId, change: () => ({ status: 'deleted', deleted_at: at, deleted_by: req.user.userId }) });
+    }
     await db.query('DELETE FROM cashbooks WHERE id = $1 AND business_id = $2', [bookId, businessId]);
     res.json({ success: true });
   } catch (err) {
     console.error('[cashbooks DELETE]', err.message);
-    res.status(500).json({ error: 'Failed to delete cashbook' });
+    storageError(res, err, 'Failed to delete cashbook');
   }
 });
 
@@ -394,6 +451,10 @@ router.patch('/:bookId/categories/:id', auth, requireBook('admin'), async (req, 
     const oldName = catRows[0].name;
     const newName = name.trim();
 
+    if (sheetsOn() && oldName !== newName) {
+      await repo.updateBooks({ bookIds: [bookId], userId: req.user.userId, change: (t) => (t.category === oldName ? { category: newName } : null) });
+    }
+
     const { rows } = await db.query(
       'UPDATE categories SET name = $1 WHERE id = $2 AND book_id = $3 RETURNING *',
       [newName, id, bookId]
@@ -407,7 +468,7 @@ router.patch('/:bookId/categories/:id', auth, requireBook('admin'), async (req, 
     res.json({ category: rows[0] });
   } catch (err) {
     console.error('[cashbooks category PATCH]', err.message);
-    res.status(500).json({ error: 'Failed to rename category' });
+    storageError(res, err, 'Failed to rename category');
   }
 });
 
@@ -438,6 +499,10 @@ router.patch('/:bookId/payment-modes/:id', auth, requireBook('admin'), async (re
     const oldName = pmRows[0].name;
     const newName = name.trim();
 
+    if (sheetsOn() && oldName !== newName) {
+      await repo.updateBooks({ bookIds: [bookId], userId: req.user.userId, change: (t) => (t.payment_mode === oldName ? { payment_mode: newName } : null) });
+    }
+
     const { rows } = await db.query(
       'UPDATE payment_modes SET name = $1 WHERE id = $2 AND book_id = $3 RETURNING *',
       [newName, id, bookId]
@@ -451,7 +516,7 @@ router.patch('/:bookId/payment-modes/:id', auth, requireBook('admin'), async (re
     res.json({ paymentMode: rows[0] });
   } catch (err) {
     console.error('[cashbooks paymentMode PATCH]', err.message);
-    res.status(500).json({ error: 'Failed to rename payment mode' });
+    storageError(res, err, 'Failed to rename payment mode');
   }
 });
 
