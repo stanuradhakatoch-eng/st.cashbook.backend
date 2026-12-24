@@ -61,6 +61,7 @@ app.use('/api/businesses/:businessId/cashbooks/:bookId/members',              re
 app.use('/api/businesses/:businessId/cashbooks/:bookId/invitations',          require('./routes/bookInvitations'));
 app.use('/api/invitations', require('./routes/invitations'));
 app.use('/api/users',      require('./routes/users'));
+app.use('/api/offline',    require('./routes/offline')); // Phase 4: key for the browser's encrypted offline queue
 app.use('/api/businesses/:businessId/team', require('./routes/businessTeam'));
 
 // ── Health check ──────────────────────────────────────────────

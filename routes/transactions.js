@@ -9,6 +9,7 @@
 //
 // Every route checks login and book permission first (requireBook), whatever
 // the storage. Users can never choose the spreadsheet, worksheet or range.
+const crypto = require('node:crypto');
 const express = require('express');
 const db = require('../db');
 const auth = require('../middleware/authMiddleware');
@@ -17,9 +18,13 @@ const { validateEntry } = require('../utils/validateEntry');
 const sheets = require('../services/sheets/client');
 const repo = require('../services/sheets/transactionRepo');
 const { SheetsError } = require('../services/sheets/errors');
+const { audit, failureCode } = require('../utils/audit');
 
 const router = express.Router({ mergeParams: true });
 const useSheets = () => sheets.config().useSheets;
+const who = (req, extra = {}) => ({
+  user: req.user?.userId, business: req.book?.businessId, book: req.book?.id, store: useSheets() ? 'sheets' : 'postgres', ...extra,
+});
 
 function makeId() {
   return 'txn_' + Date.now() + Math.random().toString(36).slice(2, 6);
@@ -69,6 +74,36 @@ function readExpectedVersion(req) {
   return { version: n };
 }
 
+// ── PostgreSQL: idempotent create and conflict-checked edit (Phase 4) ───
+// The offline queue may send the same create twice (lost response, browser
+// closed mid-request). With an Idempotency-Key the entry ID is derived from
+// user + book + key, so the second request finds the first entry instead of
+// adding another. The ID's primary key makes this safe between parallel requests.
+const pgIdFor = (userId, bookId, key) =>
+  'txn_' + crypto.createHash('sha256').update(`${userId}\n${bookId}\n${key}`).digest('hex').slice(0, 32);
+const pad2 = (n) => String(n).padStart(2, '0');
+const pgDate = (d) => (d instanceof Date ? `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` : String(d).slice(0, 10));
+const isUniqueViolation = (err) => err?.code === '23505' || /SQLITE_CONSTRAINT/.test(err?.code || '');
+
+// Does a stored PostgreSQL row hold exactly these validated values?
+function sameValues(row, e) {
+  return row.type === e.type && Number(row.amount) === e.amount && pgDate(row.date) === e.date
+    && (row.party ?? null) === e.party && (row.remarks ?? null) === e.remarks
+    && (row.category ?? null) === e.category && (row.payment_mode ?? null) === e.payment_mode
+    && (row.custom_fields ?? null) === (e.customFields ? JSON.stringify(e.customFields) : null);
+}
+
+// Optional body.expected: the values the client last saw. When given, the edit
+// only applies if the stored entry still has them (compare-and-set in one
+// UPDATE), else 409 VERSION_CONFLICT. Sheet entries use body.version instead.
+function readExpected(req) {
+  const raw = req.body?.expected;
+  if (raw === undefined || raw === null) return {};
+  const { value, error } = validateEntry(raw);
+  if (error) return { error: 'expected: ' + error };
+  return { expected: value };
+}
+
 // Storage failures → friendly response. Internal details stay in the logs.
 function storeError(res, err, fallback) {
   if (err?.code === 'CONFLICT') return res.status(409).json({ error: err.message, code: err.conflict });
@@ -96,7 +131,9 @@ function present(t, names) {
 
 const timeOf = (v) => { const n = new Date(v).getTime(); return Number.isNaN(n) ? 0 : n; };
 const newestFirst = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : timeOf(b.created_at) - timeOf(a.created_at));
-const dateText = (d) => (d instanceof Date ? d.toISOString().slice(0, 10) : d);
+// node-pg returns a DATE as local midnight; toISOString() would shift it to the
+// previous day on servers east of UTC (e.g. India). Use the local date parts.
+const dateText = (d) => (d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : d);
 
 // ── handlers ─────────────────────────────────────────────────────────
 
@@ -119,8 +156,10 @@ async function list(req, res) {
       [req.book.id]
     );
     let transactions = rows.map((t) => ({ ...t, customFields: parseCustom(t) }));
+    let unreadable = 0;
     if (useSheets()) {
-      const fromSheet = await repo.listBook(req.book.id);
+      const { transactions: fromSheet, unreadable: bad } = await repo.listBook(req.book.id);
+      unreadable = bad;
       const names = await userNames(fromSheet.map((t) => t.created_by));
       transactions = transactions.map((t) => ({ ...t, date: dateText(t.date), storage: 'postgres' }))
         .concat(fromSheet.map((t) => present(t, names)))
@@ -130,6 +169,8 @@ async function list(req, res) {
     if (limit !== null) transactions = transactions.slice(offset, offset + limit);
     res.json({
       transactions, my_role: req.book.role,
+      // Entries whose encrypted data could not be verified: never returned, always reported.
+      ...(unreadable ? { unreadable_entries: unreadable } : {}),
       ...(limit !== null ? { total, next_offset: offset + transactions.length < total ? offset + transactions.length : null } : {}),
     });
   } catch (err) {
@@ -150,21 +191,49 @@ async function create(req, res) {
       const { txn, replayed } = await repo.create({
         bookId: req.book.id, businessId: req.book.businessId, userId, entry: e, idempotencyKey: key,
       });
+      audit('txn.create', who(req, { ok: true, txn: txn.id, replayed: replayed || undefined }));
       const names = await userNames([txn.created_by]);
       return res.status(replayed ? 200 : 201).json({ transaction: present(txn, names), ...(replayed ? { replayed: true } : {}) });
     }
+    // Same key again → the entry already stored (or 409 if the values differ).
+    const id = key ? pgIdFor(userId, req.book.id, key) : makeId();
+    const replay = async () => {
+      if (!key) return false;
+      const { rows: found } = await db.query('SELECT * FROM transactions WHERE id = $1', [id]);
+      if (!found.length) return false;
+      const row = found[0];
+      if (row.book_id !== req.book.id || !sameValues(row, e)) {
+        audit('txn.create', who(req, { ok: false, code: 'IDEMPOTENCY_CONFLICT' }));
+        res.status(409).json({ error: 'This save was already used for a different entry. Please try again.', code: 'IDEMPOTENCY_CONFLICT' });
+        return true;
+      }
+      audit('txn.create', who(req, { ok: true, txn: row.id, replayed: true }));
+      const u = await db.query('SELECT name FROM users WHERE id = $1', [row.created_by]);
+      res.status(200).json({ transaction: { ...row, customFields: parseCustom(row), created_by_name: u.rows[0]?.name || null }, replayed: true });
+      return true;
+    };
+    if (await replay()) return;
     // New entries never carry attachments while the feature is disabled.
-    const { rows } = await db.query(
-      `INSERT INTO transactions (id, book_id, type, amount, date, party, remarks, category, payment_mode, attachments, custom_fields, created_by, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, COALESCE($13, NOW())) RETURNING *`,
-      [makeId(), req.book.id, e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, null,
-        e.customFields ? JSON.stringify(e.customFields) : null, userId, e.created_at]
-    );
+    let rows;
+    try {
+      ({ rows } = await db.query(
+        `INSERT INTO transactions (id, book_id, type, amount, date, party, remarks, category, payment_mode, attachments, custom_fields, created_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, COALESCE($13, NOW())) RETURNING *`,
+        [id, req.book.id, e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, null,
+          e.customFields ? JSON.stringify(e.customFields) : null, userId, e.created_at]
+      ));
+    } catch (err) {
+      // A parallel request with the same key won the insert.
+      if (key && isUniqueViolation(err) && await replay()) return;
+      throw err;
+    }
     const txn = rows[0];
+    audit('txn.create', who(req, { ok: true, txn: txn.id }));
     const userRow = await db.query('SELECT name FROM users WHERE id = $1', [userId]);
     res.status(201).json({ transaction: { ...txn, customFields: parseCustom(txn), created_by_name: userRow.rows[0]?.name || null } });
   } catch (err) {
     console.error('[transactions POST]', err.message);
+    audit('txn.create', who(req, { ok: false, code: failureCode(err) }));
     storeError(res, err, 'Failed to add transaction');
   }
 }
@@ -176,6 +245,8 @@ async function update(req, res) {
   if (error) return res.status(400).json({ error });
   const { version, error: versionError } = readExpectedVersion(req);
   if (versionError) return res.status(400).json({ error: versionError });
+  const { expected, error: expectedError } = readExpected(req);
+  if (expectedError) return res.status(400).json({ error: expectedError });
   const attachmentsSent = Object.prototype.hasOwnProperty.call(req.body, 'attachments');
 
   try {
@@ -190,7 +261,11 @@ async function update(req, res) {
           created_at: e.created_at ? new Date(e.created_at).toISOString() : cur.created_at,
         }),
       });
-      if (!txn) return res.status(404).json({ error: 'Transaction not found' });
+      if (!txn) {
+        audit('txn.update', who(req, { ok: false, txn: txnId, code: 'NOT_FOUND' }));
+        return res.status(404).json({ error: 'Transaction not found' });
+      }
+      audit('txn.update', who(req, { ok: true, txn: txn.id }));
       const names = await userNames([txn.created_by]);
       return res.json({ transaction: present(txn, names) });
     }
@@ -201,17 +276,38 @@ async function update(req, res) {
     if (!current.length) return res.status(404).json({ error: 'Transaction not found' });
     const attachments = keepExistingAttachments(current[0].attachments, attachmentsSent ? req.body.attachments : undefined);
 
+    const params = [e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, attachments,
+      e.customFields ? JSON.stringify(e.customFields) : null, e.created_at, txnId, req.book.id];
+    // Compare-and-set: only change the row if it still holds the values the client saw.
+    let guard = '';
+    if (expected) {
+      const x = expected;
+      const add = (v) => { params.push(v); return `$${params.length}`; };
+      guard = ` AND type=${add(x.type)} AND amount=${add(x.amount)} AND date=${add(x.date)}`
+        + ` AND COALESCE(party,'')=${add(x.party ?? '')} AND COALESCE(remarks,'')=${add(x.remarks ?? '')}`
+        + ` AND COALESCE(category,'')=${add(x.category ?? '')} AND COALESCE(payment_mode,'')=${add(x.payment_mode ?? '')}`
+        // No custom fields may be stored as NULL or '{}': both mean "none".
+        + ` AND COALESCE(NULLIF(custom_fields,'{}'),'')=${add(x.customFields && Object.keys(x.customFields).length ? JSON.stringify(x.customFields) : '')}`;
+    }
     const { rows } = await db.query(
       `UPDATE transactions SET type=$1, amount=$2, date=$3, party=$4, remarks=$5, category=$6, payment_mode=$7, attachments=$8, custom_fields=$9, created_at=COALESCE($10, created_at)
-       WHERE id=$11 AND book_id=$12 RETURNING *`,
-      [e.type, e.amount, e.date, e.party, e.remarks, e.category, e.payment_mode, attachments,
-        e.customFields ? JSON.stringify(e.customFields) : null, e.created_at, txnId, req.book.id]
+       WHERE id=$11 AND book_id=$12${guard} RETURNING *`,
+      params
     );
-    if (rows.length === 0) return res.status(404).json({ error: 'Transaction not found' });
+    if (rows.length === 0) {
+      const { rows: still } = expected ? await db.query('SELECT 1 FROM transactions WHERE id = $1 AND book_id = $2', [txnId, req.book.id]) : { rows: [] };
+      if (still.length) {
+        audit('txn.update', who(req, { ok: false, txn: txnId, code: 'VERSION_CONFLICT' }));
+        return res.status(409).json({ error: 'This entry was changed by someone else. Please reload and try again.', code: 'VERSION_CONFLICT' });
+      }
+      return res.status(404).json({ error: 'Transaction not found' });
+    }
     const txn = rows[0];
+    audit('txn.update', who(req, { ok: true, txn: txn.id }));
     res.json({ transaction: { ...txn, customFields: parseCustom(txn) } });
   } catch (err) {
     console.error('[transactions PATCH]', err.message);
+    audit('txn.update', who(req, { ok: false, txn: txnId, code: failureCode(err) }));
     storeError(res, err, 'Failed to update transaction');
   }
 }
@@ -223,13 +319,19 @@ async function remove(req, res) {
     if (useSheets() && isSheetId(txnId)) {
       // Soft delete: the row stays in the sheet for audit, marked deleted.
       const done = await repo.softDelete({ id: txnId, bookId: req.book.id, userId: req.user.userId });
-      if (!done) return res.status(404).json({ error: 'Transaction not found' });
+      if (!done) {
+        audit('txn.delete', who(req, { ok: false, txn: txnId, code: 'NOT_FOUND' }));
+        return res.status(404).json({ error: 'Transaction not found' });
+      }
+      audit('txn.delete', who(req, { ok: true, txn: txnId }));
       return res.json({ success: true });
     }
     await db.query('DELETE FROM transactions WHERE id = $1 AND book_id = $2', [txnId, req.book.id]);
+    audit('txn.delete', who(req, { ok: true, txn: txnId }));
     res.json({ success: true });
   } catch (err) {
     console.error('[transactions DELETE]', err.message);
+    audit('txn.delete', who(req, { ok: false, txn: txnId, code: failureCode(err) }));
     storeError(res, err, 'Failed to delete transaction');
   }
 }
@@ -278,10 +380,12 @@ async function bulk(req, res) {
           results.errors.push({ row: index + 1, error: 'This import was already used with different data' });
         }
         results.errors.sort((a, b) => a.row - b.row);
+        audit('txn.import', who(req, { ok: true, count: out.created.length, replayed: out.replayed || undefined }));
       }
       return res.json(results);
     } catch (err) {
       console.error('[transactions bulk]', err.message);
+      audit('txn.import', who(req, { ok: false, code: failureCode(err) }));
       return storeError(res, err, 'Failed to import entries');
     }
   }
@@ -301,6 +405,7 @@ async function bulk(req, res) {
     }
   }
   results.errors.sort((a, b) => a.row - b.row);
+  if (results.imported) audit('txn.import', who(req, { ok: true, count: results.imported }));
   res.json(results);
 }
 

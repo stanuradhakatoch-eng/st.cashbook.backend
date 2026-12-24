@@ -121,11 +121,17 @@ router.get('/', auth, async (req, res) => {
     if (sheetsOn() && cashbooks.length) {
       try {
         const stats = await repo.statsByBook(cashbooks.map((b) => b.id));
-        cashbooks = cashbooks.map((b) => ({
-          ...b,
-          transaction_count: String(Number(b.transaction_count || 0) + (stats[b.id]?.count || 0)),
-          net_balance: round2(b.net_balance + (stats[b.id]?.net || 0)),
-        }));
+        cashbooks = cashbooks.map((b) => {
+          const s = stats[b.id] || {};
+          // A book with entries that could not be decrypted gets no balance
+          // rather than a wrong one.
+          if (s.unreadable) return { ...b, net_balance: null, balance_unavailable: true, unreadable_entries: s.unreadable };
+          return {
+            ...b,
+            transaction_count: String(Number(b.transaction_count || 0) + (s.count || 0)),
+            net_balance: round2(b.net_balance + (s.net || 0)),
+          };
+        });
       } catch (e) {
         // The list still opens; balances show as unavailable.
         console.warn('[cashbooks GET] sheet totals unavailable:', e.kind || e.message);
@@ -173,6 +179,7 @@ router.get('/summary', auth, async (req, res) => {
        WHERE ${where}`,
       params
     );
+    let unreadableTotal = 0;
     let cashIn = Number(rows[0]?.total_in) || 0;
     let cashOut = Number(rows[0]?.total_out) || 0;
     if (sheetsOn()) {
@@ -185,11 +192,15 @@ router.get('/summary', auth, async (req, res) => {
       if (books.length) {
         const t = await repo.totals(books.map((b) => b.id), { from, to });
         cashIn += t.cashIn; cashOut += t.cashOut;
+        unreadableTotal = t.unreadable || 0;
       }
     }
     cashIn = round2(cashIn);
     cashOut = round2(cashOut);
-    res.json({ cashIn, cashOut, netBalance: round2(cashIn - cashOut) });
+    res.json({
+      cashIn, cashOut, netBalance: round2(cashIn - cashOut),
+      ...(unreadableTotal ? { incomplete: true, unreadable_entries: unreadableTotal } : {}),
+    });
   } catch (err) {
     console.error('[cashbooks summary GET]', err.message);
     storageError(res, err, 'Failed to fetch summary');
