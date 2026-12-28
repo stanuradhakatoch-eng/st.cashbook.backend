@@ -10,6 +10,8 @@ const BookInvitation = require('./BookInvitation');
 
 const Category       = require('./Category');
 const PaymentMode    = require('./PaymentMode');
+const ReportSetting  = require('./ReportSetting');
+const ReportRun      = require('./ReportRun');
 
 // Sync order respects foreign-key dependencies
 const SYNC_ORDER = [
@@ -24,6 +26,8 @@ const SYNC_ORDER = [
   BookInvitation, // → cashbooks
   Category,       // → cashbooks
   PaymentMode,    // → cashbooks
+  ReportSetting,  // → businesses, users (Phase 5)
+  ReportRun,      // → businesses, users (Phase 5)
 ];
 
 async function syncAll() {
@@ -49,5 +53,7 @@ module.exports = {
   BookInvitation,
   Category,
   PaymentMode,
+  ReportSetting,
+  ReportRun,
   syncAll,
 };

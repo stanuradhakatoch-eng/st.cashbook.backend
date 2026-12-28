@@ -771,7 +771,9 @@ test('phase 3: sensitive values are encrypted in the sheet and decrypted for aut
   assert.ok(!JSON.stringify(after).includes('9911'));
   assert.equal(plainOf(back.id).remarks, 'Updated secret 9911');
   // Nothing sensitive in the server log either (audit lines included).
-  for (const secret of ['Secret Party', '7788', '4321.09', '9911', ENC_KEY]) assert.ok(!api.log.includes(secret), `log must not contain ${secret}`);
+  // Numbers as whole words: random hex IDs in audit lines (gs_…7788…) are not amounts.
+  const inLog = (v) => (/^[\d.]+$/.test(v) ? new RegExp(`(^|[^0-9a-f.])${v.replace('.', '\\.')}([^0-9a-f]|$)`).test(api.log) : api.log.includes(v));
+  for (const secret of ['Secret Party', '7788', '4321.09', '9911', ENC_KEY]) assert.ok(!inLog(secret), `log must not contain ${secret}`);
 });
 
 test('phase 3: audit events for create, update, delete and failures (no amounts or text)', async () => {

@@ -307,6 +307,16 @@ const listBook = (bookId) => withView((v) => ({
   unreadable: unreadableIn(v, bookId),
 }));
 
+// Active transactions of several books from ONE shared read (daily reports):
+// { bookId: { transactions, unreadable } }.
+const listBooks = (bookIds) => withView((v) => {
+  const out = Object.fromEntries(bookIds.map((b) => [b, { transactions: [], unreadable: unreadableIn(v, b) }]));
+  for (const { txn } of v.rows) {
+    if (txn.status === 'active' && out[txn.book_id]) out[txn.book_id].transactions.push(txn);
+  }
+  return out;
+});
+
 // { bookId: { count, net } } for the given books.
 const statsByBook = (bookIds) => withView((v) => {
   const want = new Set(bookIds);
@@ -481,6 +491,6 @@ async function status() {
 function _resetForTests() { ready = null; lastFailure = null; snap = null; tail = Promise.resolve(); }
 
 module.exports = {
-  listBook, statsByBook, totals, create, createMany, update, softDelete, updateBooks,
+  listBook, listBooks, statsByBook, totals, create, createMany, update, softDelete, updateBooks,
   ensureReady, status, verifyStructure, deriveId, _resetForTests,
 };

@@ -19,6 +19,7 @@ const sheets = require('../services/sheets/client');
 const repo = require('../services/sheets/transactionRepo');
 const { SheetsError } = require('../services/sheets/errors');
 const { audit, failureCode } = require('../utils/audit');
+const { parseCustom, userNames, present, newestFirst, dateText } = require('../utils/txnShape');
 
 const router = express.Router({ mergeParams: true });
 const useSheets = () => sheets.config().useSheets;
@@ -30,10 +31,6 @@ function makeId() {
   return 'txn_' + Date.now() + Math.random().toString(36).slice(2, 6);
 }
 
-const parseCustom = (t) => {
-  if (!t.custom_fields) return {};
-  try { return JSON.parse(t.custom_fields); } catch { return {}; }
-};
 
 const parseAttachments = (value) => {
   if (!value) return [];
@@ -115,25 +112,6 @@ function storeError(res, err, fallback) {
   return res.status(500).json({ error: fallback });
 }
 
-async function userNames(ids) {
-  const unique = [...new Set(ids.filter(Boolean))];
-  if (!unique.length) return new Map();
-  const params = unique.map((_, i) => `$${i + 1}`).join(',');
-  const { rows } = await db.query(`SELECT id, name FROM users WHERE id IN (${params})`, unique);
-  return new Map(rows.map((r) => [r.id, r.name]));
-}
-
-// Sheet transaction → the same shape the API has always returned.
-function present(t, names) {
-  const { request_hash: _h, status: _s, deleted_at: _da, deleted_by: _db, ...rest } = t;
-  return { ...rest, customFields: parseCustom(t), created_by_name: names?.get(t.created_by) ?? null, storage: 'sheets' };
-}
-
-const timeOf = (v) => { const n = new Date(v).getTime(); return Number.isNaN(n) ? 0 : n; };
-const newestFirst = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : timeOf(b.created_at) - timeOf(a.created_at));
-// node-pg returns a DATE as local midnight; toISOString() would shift it to the
-// previous day on servers east of UTC (e.g. India). Use the local date parts.
-const dateText = (d) => (d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : d);
 
 // ── handlers ─────────────────────────────────────────────────────────
 

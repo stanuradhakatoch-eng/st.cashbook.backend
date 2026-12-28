@@ -247,4 +247,5 @@ async function sendOtpEmail({ to, otp }) {
   }
 }
 
-module.exports = { sendOtpEmail, verifyConnection };
+// getTransporter is shared with the daily report mailer (services/reports/mailer.js).
+module.exports = { sendOtpEmail, verifyConnection, getTransporter };

@@ -26,7 +26,11 @@ app.use((req, res, next) => {
   if (!origin || ALLOWED_ORIGINS.has(origin)) return next();
   return res.status(403).json({ error: 'Origin not allowed' });
 });
-app.use(cors({ origin: (origin, cb) => cb(null, origin || false), credentials: true }));
+app.use(cors({
+  origin: (origin, cb) => cb(null, origin || false), credentials: true,
+  // Report downloads: the file name and the "incomplete report" flags.
+  exposedHeaders: ['Content-Disposition', 'X-Report-Unreadable', 'X-Report-Details-Omitted'],
+}));
 
 // ── Security headers ──────────────────────────────────────────
 app.use((req, res, next) => {
@@ -63,6 +67,7 @@ app.use('/api/invitations', require('./routes/invitations'));
 app.use('/api/users',      require('./routes/users'));
 app.use('/api/offline',    require('./routes/offline')); // Phase 4: key for the browser's encrypted offline queue
 app.use('/api/businesses/:businessId/team', require('./routes/businessTeam'));
+app.use('/api/businesses/:businessId/reports', require('./routes/reports')); // Phase 5: daily reports
 
 // ── Health check ──────────────────────────────────────────────
 app.get('/api/health', (req, res) => {
@@ -106,6 +111,8 @@ async function start() {
   }
 
   // SMTP verify — best-effort, never blocks server startup
+  require('./services/reports/scheduler').start(); // Phase 5: automatic daily reports
+
   verifyConnection().catch(err =>
     console.warn('[startup] SMTP check failed (non-fatal):', err.message)
   );

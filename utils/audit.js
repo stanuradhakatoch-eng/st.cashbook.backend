@@ -1,4 +1,4 @@
-// Audit trail for transaction changes: one JSON line per event on stdout.
+// Audit trail for transaction changes and reports: one JSON line per event on stdout.
 //
 // Holds WHO did WHAT to WHICH record and whether it worked. Never amounts,
 // text, party names, tokens or keys. Hosting platforms (Render) keep stdout
